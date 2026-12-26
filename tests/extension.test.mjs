@@ -336,3 +336,55 @@ test("Import input classifier, currency math, and poe.ninja HTML extractor behav
   assert.equal(exPrice.divineValue, 0.5);
   assert.equal(exPrice.label, "75 Ex");
 });
+
+test("Leveling character search caps max level, scales floors, and respects already-socketed runes", async () => {
+  const accel = await getAccel();
+  const lvl10Profile = await buildProfileFromPob(
+    SAMPLE_POB_XML.replace('level="92"', 'level="10"')
+  );
+  assert.equal(lvl10Profile.level, 10);
+
+  const ranked = rankSlotsForUpgrade(accel, lvl10Profile);
+  const boots = ranked.find((r) => r.slot === "Boots");
+  const search = await buildUpgradeSearchUrl(boots, lvl10Profile, {
+    league: "Conquerors of Wraeclast",
+    maxDivines: 5 / 150,
+    exPerDivine: 150,
+    enforceMaxLevel: true,
+  });
+  const decoded = await decodeTrade2Query(search.slug);
+  assert.equal(decoded.filters.req_filters.filters.lvl.max, 10);
+  assert.equal(decoded.filters.trade_filters.filters.price.option, "exalted");
+  assert.equal(decoded.filters.trade_filters.filters.price.max, 5);
+
+  // Item with 20% quality AND 2 already-socketed Iron Runes (collapsed into one "36% increased Physical Damage" runeMod)
+  // must NOT claim empty-socket rune craft potential!
+  const filledMaul = {
+    id: "maul_filled",
+    listing: { price: { amount: 1, currency: "divine" } },
+    item: {
+      frameType: 2,
+      name: "Annealed Giant Maul",
+      typeLine: "Giant Maul",
+      baseType: "Giant Maul",
+      ilvl: 62,
+      sockets: [{ group: 0 }, { group: 0 }],
+      socketedItems: [{ typeLine: "Greater Iron Rune" }, { typeLine: "Greater Iron Rune" }],
+      properties: [
+        { name: "Two Hand Mace", values: [] },
+        { name: "Quality", values: [["+20%", 1]] },
+        { name: "Physical Damage", values: [["202-312", 1]] },
+        { name: "Critical Hit Chance", values: [["5.00%", 0]] },
+        { name: "Attacks per Second", values: [["1.00", 0]] },
+      ],
+      runeMods: ["36% increased Physical Damage"],
+      explicitMods: ["Adds 20 to 35 Physical Damage"],
+    },
+  };
+  const evalFilled = evaluateListingForBuild(accel, filledMaul, lvl10Profile);
+  assert.equal(evalFilled.ok, true);
+  assert.ok(
+    !evalFilled.craftPotential || evalFilled.craftPotential.gainOverListed === 0,
+    `Expected 0 socket/quality craft gain on 20%Q + 2 filled runes maul, got ${JSON.stringify(evalFilled.craftPotential)}`
+  );
+});

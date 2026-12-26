@@ -35,7 +35,8 @@
   let flushTimer = null;
   let forcedSlot = "";
   let currentSort = "none";
-  let hunterBudgetDiv = 5;
+  let hunterBudgetDiv = null; // null = auto (10 Ex for leveling <=50, 5 Div for endgame)
+  let enforceMaxLevel = true;
   let activeDrawerTab = "hunter"; // hunter | import | settings
 
   function esc(str) {
@@ -283,8 +284,14 @@
     }
 
     const score = res.compositePct;
-    const scoreTone = score >= 3 ? "pe-pill-up" : (score <= -2 ? "pe-pill-down" : "pe-pill-neutral");
-    const dealTag = isDealGem(res)
+    const cantEquip = (res.buildBreakers || []).some((w) => w.code === "req_level" || w.code?.startsWith("req_"));
+    const scoreTone = cantEquip
+      ? "pe-pill-neutral"
+      : (score >= 3 ? "pe-pill-up" : (score <= -2 ? "pe-pill-down" : "pe-pill-neutral"));
+    const cantEquipTag = cantEquip
+      ? `<span class="pe-pill pe-pill-warn">⛔ Can't equip</span>`
+      : "";
+    const dealTag = !cantEquip && isDealGem(res)
       ? `<span class="pe-pill pe-pill-deal" title="Meets your upgrade & budget alert threshold">★ DEAL</span>`
       : "";
     const slotTag = res.matchedSlot
@@ -346,6 +353,7 @@
     strip.innerHTML = `
       <div class="pe-strip-row">
         ${dealTag}
+        ${cantEquipTag}
         <span class="pe-pill ${scoreTone}"><strong>${fmtSignedPct(score)}</strong></span>
         <span class="pe-pill pe-pill-metrics">
           DPS <strong class="${dpsTone}">${fmtSignedPct(res.dpsPct)}</strong>
@@ -395,10 +403,12 @@
       const r = evalCache.get(id);
       if (sortMode === "none") return -(rowOriginalOrder.get(row) ?? 0);
       if (!r || !r.ok) return -999999;
-      if (sortMode === "upgrade") return r.compositePct;
-      if (sortMode === "value") return r.valuePerDivine ?? -99999;
-      if (sortMode === "dps") return r.dpsPct;
-      if (sortMode === "ehp") return r.ehpPct;
+      const cantEquip = (r.buildBreakers || []).some((w) => w.code === "req_level" || w.code?.startsWith("req_"));
+      const equipOffset = cantEquip ? -10000 : 0;
+      if (sortMode === "upgrade") return r.compositePct + equipOffset;
+      if (sortMode === "value") return (r.valuePerDivine ?? -99999) + equipOffset;
+      if (sortMode === "dps") return r.dpsPct + equipOffset;
+      if (sortMode === "ehp") return r.ehpPct + equipOffset;
       return 0;
     };
 
@@ -435,7 +445,32 @@
     root.classList.toggle("pe-drawer-collapsed", collapsed);
 
     if (collapsed) {
-      root.innerHTML = `
+      const exRate = Math.max(1, Number(state.settings.exPerDivine || 150));
+    const charLvl = Number(b?.level || 0);
+    const isLevelingChar = charLvl > 0 && charLvl <= 60;
+    const budgetPresets = isLevelingChar
+      ? [
+          { div: 5 / exRate, label: "5 Ex" },
+          { div: 20 / exRate, label: "20 Ex" },
+          { div: 1, label: "1 Div" },
+          { div: 0, label: "Any" },
+        ]
+      : [
+          { div: 1, label: "1 Div" },
+          { div: 3, label: "3 Div" },
+          { div: 5, label: "5 Div" },
+          { div: 15, label: "15 Div" },
+          { div: 0, label: "Any" },
+        ];
+    const effectiveBudgetDiv = hunterBudgetDiv === null
+      ? (isLevelingChar ? 5 / exRate : 5)
+      : hunterBudgetDiv;
+
+    const levelFilterRow = charLvl > 0 && charLvl < 90
+      ? `<label class="pe-level-toggle"><input type="checkbox" id="peEnforceMaxLevel" ${enforceMaxLevel ? "checked" : ""} /><span>Cap search to my level (≤ Lv ${charLvl})</span></label>`
+      : "";
+
+    root.innerHTML = `
         <button type="button" class="pe-fab" id="peExpandDrawer" title="Open PoE Engine Trade Copilot">
           <span class="pe-fab-dot"></span>
           <span>PoE Engine</span>
@@ -470,6 +505,31 @@
           </div>
         `).join("")
       : `<div class="pe-empty-box">No character loaded yet. Switch to <strong>Import</strong> to paste a PoB2 code, <code>pobb.in</code>, or <code>poe.ninja</code> URL — or visit <code>poeengine.com</code> to auto-sync.</div>`;
+
+    const exRate = Math.max(1, Number(state.settings.exPerDivine || 150));
+    const charLvl = Number(b?.level || 0);
+    const isLevelingChar = charLvl > 0 && charLvl <= 60;
+    const budgetPresets = isLevelingChar
+      ? [
+          { div: 5 / exRate, label: "5 Ex" },
+          { div: 20 / exRate, label: "20 Ex" },
+          { div: 1, label: "1 Div" },
+          { div: 0, label: "Any" },
+        ]
+      : [
+          { div: 1, label: "1 Div" },
+          { div: 3, label: "3 Div" },
+          { div: 5, label: "5 Div" },
+          { div: 15, label: "15 Div" },
+          { div: 0, label: "Any" },
+        ];
+    const effectiveBudgetDiv = hunterBudgetDiv === null
+      ? (isLevelingChar ? 5 / exRate : 5)
+      : hunterBudgetDiv;
+
+    const levelFilterRow = charLvl > 0 && charLvl < 90
+      ? `<label class="pe-level-toggle"><input type="checkbox" id="peEnforceMaxLevel" ${enforceMaxLevel ? "checked" : ""} /><span>Cap search to my level (≤ Lv ${charLvl})</span></label>`
+      : "";
 
     root.innerHTML = `
       <div class="pe-drawer-head">
@@ -527,9 +587,10 @@
 
       <div class="pe-tab-body" ${activeDrawerTab === "hunter" ? "" : "hidden"}>
         <div class="pe-budget-row">
-          <span>Max Budget:</span>
-          ${[1, 3, 5, 15, 0].map((v) => `<button type="button" class="pe-chip-btn ${hunterBudgetDiv === v ? "is-active" : ""}" data-pe-budget="${v}">${v === 0 ? "Any" : `${v} Div`}</button>`).join("")}
+          <span>Budget:</span>
+          ${budgetPresets.map((p) => `<button type="button" class="pe-chip-btn ${Math.abs(effectiveBudgetDiv - p.div) < 1e-6 ? "is-active" : ""}" data-pe-budget="${p.div}">${p.label}</button>`).join("")}
         </div>
+        ${levelFilterRow}
         <div class="pe-slot-list">${hunterListHtml}</div>
       </div>
 
@@ -606,9 +667,18 @@
       });
     });
 
+    root.querySelector("#peEnforceMaxLevel")?.addEventListener("change", (e) => {
+      enforceMaxLevel = Boolean(e.target.checked);
+    });
+
     root.querySelectorAll("[data-pe-hunt-slot]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const slot = btn.getAttribute("data-pe-hunt-slot");
+        const exRate = Math.max(1, Number(state.settings.exPerDivine || 150));
+        const charLvl = Number(state.activeBuild?.level || 0);
+        const budgetToSend = hunterBudgetDiv === null
+          ? (charLvl > 0 && charLvl <= 60 ? 5 / exRate : 5)
+          : hunterBudgetDiv;
         btn.disabled = true;
         btn.textContent = "...";
         try {
@@ -616,7 +686,8 @@
             type: "BUILD_SLOT_SEARCH_URL",
             slot,
             league: detectLeagueFromPath(),
-            maxDivines: hunterBudgetDiv,
+            maxDivines: budgetToSend,
+            enforceMaxLevel,
             mode: state.settings.mode,
           });
           if (resp?.ok && resp.url) {

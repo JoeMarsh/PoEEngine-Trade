@@ -243,7 +243,19 @@ export function extractListingMeta(entry, exPerDivine = 150) {
 
   if (apiItem) {
     socketsTotal = Array.isArray(apiItem.sockets) ? apiItem.sockets.length : 0;
-    socketsFilled = Array.isArray(apiItem.runeMods) ? apiItem.runeMods.length : 0;
+    const socketedCount = Array.isArray(apiItem.socketedItems) ? apiItem.socketedItems.length : 0;
+    const runeLines = Array.isArray(apiItem.runeMods) ? apiItem.runeMods : [];
+    // PoE2 collapses two identical Iron/Res runes into one runeMods line (e.g. "36% increased Physical Damage").
+    // Prefer exact socketedItems.length when present; also detect merged duplicate rune magnitudes cleanly.
+    let inferredRuneSlots = runeLines.length;
+    if (socketsTotal >= 2 && runeLines.length === 1 && socketedCount === 0) {
+      const mPhys = /(\d+)% increased Physical Damage/i.exec(String(runeLines[0] || ""));
+      const mRes = /\+(\d+)% to (?:Fire|Cold|Lightning|Chaos) Resistance/i.exec(String(runeLines[0] || ""));
+      if ((mPhys && Number(mPhys[1]) >= 28) || (mRes && Number(mRes[1]) >= 22)) {
+        inferredRuneSlots = Math.min(socketsTotal, 2);
+      }
+    }
+    socketsFilled = Math.max(socketedCount, inferredRuneSlots);
 
     if (Array.isArray(apiItem.properties)) {
       const qProp = apiItem.properties.find((p) => /^Quality/i.test(String(p?.name || "")));
@@ -440,10 +452,9 @@ function buildCraftedVariantText(baseText, candParsed, meta, buildProfile) {
   let text = String(baseText || "");
   const isWeapon = Boolean(candParsed?.weapon_data);
   const isArmour = Boolean(candParsed?.armour_data);
-  const emptySockets = Math.max(
-    meta.emptySockets || 0,
-    Math.max(0, Number(candParsed?.sockets || 0) - (candParsed?.runes?.length || 0))
-  );
+  const emptySockets = meta.socketsTotal > 0
+    ? Math.max(0, meta.emptySockets || 0)
+    : Math.max(0, Number(candParsed?.sockets || 0) - (candParsed?.runes?.length || 0));
   const curQuality = Math.max(meta.quality || 0, Number(candParsed?.quality || 0));
 
   if ((isWeapon || isArmour) && curQuality < 20) {

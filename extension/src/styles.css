@@ -412,10 +412,26 @@
 .pe-budget-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   font-size: 11px;
   color: #bdb5a8;
+}
+
+.pe-level-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  color: #e6c77c;
+  cursor: pointer;
+}
+
+.pe-level-toggle input {
+  accent-color: #c89b3c;
+  margin: 0;
 }
 
 .pe-chip-btn {

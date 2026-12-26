@@ -277,6 +277,9 @@ async function handleBuildSlotSearch(msg) {
   const spec = await buildUpgradeSearchUrl(slotInfo, activeBuild, {
     league: msg.league || settings.league,
     maxDivines: Number(msg.maxDivines || 0),
+    maxLevel: msg.maxLevel != null ? Number(msg.maxLevel) : undefined,
+    enforceMaxLevel: msg.enforceMaxLevel !== false,
+    exPerDivine: Number(settings.exPerDivine || 150),
     mode: msg.mode || settings.mode,
   });
   return { ok: true, ...spec, slotInfo };

@@ -262,13 +262,22 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   const league = String(options.league || DEFAULT_POE2_LEAGUES[0]).trim() || "Standard";
   const maxDivines = Number(options.maxDivines || 0);
   const mode = options.mode || "balanced";
+  const charLevel = Number(buildProfile?.level || 0);
+  const enforceMaxLevel = options.enforceMaxLevel !== false;
+  const maxLevel = Number.isFinite(Number(options.maxLevel)) && Number(options.maxLevel) > 0
+    ? Number(options.maxLevel)
+    : (enforceMaxLevel && charLevel > 0 && charLevel < 90 ? charLevel : 0);
+
+  const isEarlyLeveling = maxLevel > 0 && maxLevel <= 35;
+  const isLeveling = maxLevel > 0 && maxLevel <= 75;
+
   const stats = buildProfile?.stats || {};
   const isAttack = Number(stats.is_attack ?? 1) !== 0;
   const isEsHeavy = Number(stats.energy_shield || 0) > Number(stats.life || 0) * 0.45;
   const isCrit = Number(stats.crit_chance || 0) >= 25;
-  const needsChaosRes = Number(buildProfile?.resistances?.chaos ?? 0) < 60;
+  const needsChaosRes = !isEarlyLeveling && Number(buildProfile?.resistances?.chaos ?? 0) < 60;
 
-  // Unique slot: search exact unique name within budget
+  // Unique slot: search exact unique name within budget & level
   if (slotInfo.rarity === "UNIQUE" && slotInfo.name) {
     const query = {
       status: { option: "available" },
@@ -276,13 +285,19 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
       filters: {},
       stats: [{ type: "and", filters: [] }],
     };
+    if (maxLevel > 0) {
+      query.filters.req_filters = {
+        disabled: false,
+        filters: { lvl: { max: maxLevel } },
+      };
+    }
     if (maxDivines > 0) {
       query.filters.trade_filters = {
         disabled: false,
         filters: {
           price: maxDivines >= 1
             ? { option: "divine", max: maxDivines }
-            : { option: "exalted", max: Math.max(1, Math.round(maxDivines * 150)) },
+            : { option: "exalted", max: Math.max(1, Math.round(maxDivines * (Number(options.exPerDivine) || 150))) },
         },
       };
     }
@@ -290,7 +305,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     return {
       url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
       slug,
-      summary: `Unique: ${slotInfo.name}${maxDivines > 0 ? ` (≤ ${maxDivines} Div)` : ""}`,
+      summary: `Unique: ${slotInfo.name}${maxLevel > 0 ? ` (≤ Lv ${maxLevel})` : ""}${maxDivines > 0 ? ` (≤ ${maxDivines >= 1 ? `${maxDivines} Div` : `${Math.max(1, Math.round(maxDivines * (Number(options.exPerDivine) || 150)))} Ex`})` : ""}`,
       query,
     };
   }
@@ -304,13 +319,21 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     },
   };
 
+  if (maxLevel > 0) {
+    filters.req_filters = {
+      disabled: false,
+      filters: { lvl: { max: maxLevel } },
+    };
+  }
+
+  const exPerDiv = Math.max(1, Number(options.exPerDivine) || 150);
   if (maxDivines > 0) {
     filters.trade_filters = {
       disabled: false,
       filters: {
         price: maxDivines >= 1
           ? { option: "divine", max: maxDivines }
-          : { option: "exalted", max: Math.max(1, Math.round(maxDivines * 150)) },
+          : { option: "exalted", max: Math.max(1, Math.round(maxDivines * exPerDiv)) },
       },
     };
   }
@@ -319,21 +342,36 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   const weightFilters = [];
   const equipFilters = {};
   const summaryParts = [slotInfo.slot];
+  if (maxLevel > 0) summaryParts.push(`≤ Lv ${maxLevel}`);
 
   const m = slotInfo.metrics || {};
 
-  // Slot-specific practical floor filters so results are immediate real upgrades
+  // Slot-specific practical floor filters scaled to character level so leveling searches return real equippable upgrades
   if (slotInfo.category === "armour.boots") {
-    const msFloor = Math.min(35, Math.max(25, (m.ms || 20)));
-    andFilters.push({ id: STAT_IDS.move_speed, value: { min: msFloor } });
-    summaryParts.push(`${msFloor}%+ MS`);
+    const levelMsCap = maxLevel > 0 && maxLevel <= 20
+      ? 10
+      : (isEarlyLeveling ? 15 : (maxLevel > 0 && maxLevel <= 55 ? 20 : 25));
+    const msFloor = Math.min(35, Math.max(levelMsCap, m.ms || 0));
+    if (msFloor >= 10) {
+      andFilters.push({ id: STAT_IDS.move_speed, value: { min: msFloor } });
+      summaryParts.push(`${msFloor}%+ MS`);
+    }
   }
 
   if (slotInfo.category.startsWith("weapon.")) {
-    if (isAttack && m.weaponDps > 100 && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(slotInfo.category)) {
-      const dpsFloor = Math.round(m.weaponDps * 1.05);
-      equipFilters.dps = { min: dpsFloor };
-      summaryParts.push(`≥${dpsFloor} DPS`);
+    if (isAttack && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(slotInfo.category)) {
+      if (m.weaponDps > 20) {
+        const dpsFloor = Math.round(m.weaponDps * (isEarlyLeveling ? 1.1 : 1.05));
+        equipFilters.dps = { min: dpsFloor };
+        summaryParts.push(`≥${dpsFloor} DPS`);
+      }
+      if (isEarlyLeveling) {
+        weightFilters.push(
+          { id: STAT_IDS.phys_pct, value: { weight: 1.5 } },
+          { id: STAT_IDS.flat_phys_attacks, value: { weight: 2.5 } },
+          { id: STAT_IDS.attack_speed, value: { weight: 2.0 } }
+        );
+      }
     } else if (!isAttack) {
       weightFilters.push(
         { id: STAT_IDS.lvl_spell, value: { weight: 35 } },
@@ -353,7 +391,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
       weightFilters.push({ id: STAT_IDS.pseudo_life, value: { weight: Number((1.2 * ehpBoost).toFixed(2)) } });
     } else {
       weightFilters.push({ id: STAT_IDS.pseudo_es, value: { weight: Number((1.1 * ehpBoost).toFixed(2)) } });
-      if (/Helmet|Body Armour|Gloves|Boots/.test(slotInfo.slot) && m.armourEs >= 80) {
+      if (!isEarlyLeveling && /Helmet|Body Armour|Gloves|Boots/.test(slotInfo.slot) && m.armourEs >= 80) {
         const esFloor = Math.round(m.armourEs * 0.95);
         equipFilters.es = { min: esFloor };
         summaryParts.push(`≥${esFloor} ES`);
@@ -361,8 +399,8 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     }
 
     // Preserve needed resistances if the equipped item already carries substantial res
-    if (m.eleRes >= 35) {
-      const resFloor = Math.max(25, Math.round(m.eleRes * 0.65));
+    if (!isEarlyLeveling && m.eleRes >= 35) {
+      const resFloor = Math.max(20, Math.round(m.eleRes * (isLeveling ? 0.55 : 0.65)));
       andFilters.push({ id: STAT_IDS.pseudo_ele_res, value: { min: resFloor } });
       summaryParts.push(`${resFloor}%+ Ele Res`);
     }
@@ -416,7 +454,11 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   }
 
   if (maxDivines > 0) {
-    summaryParts.push(`≤ ${maxDivines} Div`);
+    summaryParts.push(
+      maxDivines >= 1
+        ? `≤ ${maxDivines} Div`
+        : `≤ ${Math.max(1, Math.round(maxDivines * exPerDiv))} Ex`
+    );
   }
 
   const query = {
