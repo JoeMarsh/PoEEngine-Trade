@@ -7,6 +7,8 @@ import { bytesToBase64Url } from "./pob-codec.js";
 export const TRADE2_BASE_URL = "https://www.pathofexile.com/trade2/search/poe2";
 
 export const DEFAULT_POE2_LEAGUES = [
+  "Conquerors of Wraeclast",
+  "HC Conquerors of Wraeclast",
   "Forbidden Rites",
   "HC Forbidden Rites",
   "Standard",

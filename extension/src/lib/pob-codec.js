@@ -4,7 +4,8 @@
 import { extractPobBuildContext } from "./wasm-accel.js";
 
 const POBBIN_RE = /^(?:https?:\/\/)?(?:www\.)?pobb\.in\/([A-Za-z0-9_-]{4,32})(?:\/raw)?\/?(?:[?#].*)?$/i;
-const POENINJA_URL_RE = /^https?:\/\/(?:www\.)?poe\.ninja\/(?:poe2\/)?builds\/[^/]+\/character\/([^/?#]+)\/([^/?#]+)/i;
+const POENINJA_BUILDS_RE = /^https?:\/\/(?:www\.)?poe\.ninja\/(?:poe2\/)?builds\/[^/]+\/character\/([^/?#]+)\/([^/?#]+)/i;
+const POENINJA_PROFILE_RE = /^https?:\/\/(?:www\.)?poe\.ninja\/(?:poe2\/)?profile\/([^/?#]+)\/[^/]+\/character\/([^/?#]+)/i;
 
 export function base64UrlToBytes(b64) {
   let clean = String(b64 || "").trim().replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
@@ -71,7 +72,7 @@ export function classifyImportInput(rawInput) {
     return { kind: "pobbin", id: pobb[1], url: `https://pobb.in/${pobb[1]}` };
   }
 
-  const ninja = POENINJA_URL_RE.exec(trimmed);
+  const ninja = POENINJA_BUILDS_RE.exec(trimmed) || POENINJA_PROFILE_RE.exec(trimmed);
   if (ninja) {
     return {
       kind: "poeninja",

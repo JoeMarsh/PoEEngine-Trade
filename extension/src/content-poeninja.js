@@ -7,34 +7,36 @@
   const BTN_ID = "pe-ninja-sync-btn";
 
   function isCharacterPage() {
-    return /\/(?:poe2\/)?builds\/[^/]+\/character\//i.test(window.location.pathname);
+    return /\/(?:poe2\/)?(?:profile|builds)\/.+\/character\/[^/?#]+/i.test(window.location.pathname);
   }
 
   function extractCharacterName() {
     const parts = window.location.pathname.split("/").filter(Boolean);
     const charIdx = parts.findIndex((p) => p.toLowerCase() === "character");
-    if (charIdx >= 0 && parts[charIdx + 2]) {
-      return decodeURIComponent(parts[charIdx + 2]);
+    if (charIdx >= 0) {
+      // /poe2/builds/{league}/character/{account}/{name} vs /poe2/profile/{account}/{league}/character/{name}
+      const candidate = parts[charIdx + 2] || parts[charIdx + 1];
+      if (candidate) return decodeURIComponent(candidate);
     }
     const h1 = document.querySelector("h1");
     return h1 ? h1.textContent.trim().slice(0, 48) : "poe.ninja Character";
   }
 
   function findPobCodeInPage() {
-    // 1. Look for input / textarea / code containing a PoB share code or pobb.in link
-    const inputs = document.querySelectorAll("input[value], textarea, a[href*='pobb.in']");
+    // 1. Check ALL inputs & textareas (React/Svelte sets .value property, not always the HTML attribute!)
+    const inputs = document.querySelectorAll("input, textarea, a[href*='pobb.in']");
     for (const el of inputs) {
       if (el.tagName === "A") {
         const href = el.getAttribute("href") || "";
         if (/pobb\.in\/[A-Za-z0-9_-]{4,32}/i.test(href)) return href;
       } else {
-        const val = (el.value || el.textContent || "").trim();
+        const val = String(el.value || el.getAttribute("value") || el.textContent || "").trim();
         if (/^https?:\/\/pobb\.in\/[A-Za-z0-9_-]{4,32}/i.test(val)) return val;
-        if (val.length >= 100 && /^e[NJ][A-Za-z0-9+/=_-]+$/.test(val)) return val;
+        if (val.length >= 80 && /^e[NJ][A-Za-z0-9+/=_-]+$/.test(val)) return val;
       }
     }
 
-    // 2. Scan embedded scripts / next data for pobb.in or pobCode
+    // 2. Scan embedded scripts / page markup for pobb.in or pobCode
     const html = document.documentElement?.innerHTML || "";
     const pobb = /https?:\/\/pobb\.in\/[A-Za-z0-9_-]{4,32}/i.exec(html);
     if (pobb) return pobb[0];

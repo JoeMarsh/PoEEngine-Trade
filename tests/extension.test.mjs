@@ -324,6 +324,11 @@ test("Import input classifier, currency math, and poe.ninja HTML extractor behav
   assert.equal(ninja.kind, "poeninja");
   assert.equal(ninja.character, "MySpark");
 
+  const ninjaProfile = classifyImportInput("https://poe.ninja/poe2/profile/Exile-1234/conquerorsofwraeclast/character/MyWarrior");
+  assert.equal(ninjaProfile.kind, "poeninja");
+  assert.equal(ninjaProfile.account, "Exile-1234");
+  assert.equal(ninjaProfile.character, "MyWarrior");
+
   const hit = extractPobCodeFromNinjaHtml(`<a href="https://pobb.in/XyZ98765">PoB</a>`);
   assert.deepEqual(hit, { kind: "pobbin", id: "XyZ98765" });
 
