@@ -105,6 +105,15 @@
   color: #fcd34d;
 }
 
+.pe-pill-guide {
+  background: rgba(45, 212, 191, 0.14);
+  border-color: rgba(45, 212, 191, 0.45);
+  color: #5eead4;
+  font-weight: 600;
+}
+
+.pe-guide-line { color: #5eead4; }
+
 .pe-pill-muted {
   color: #9ca3af;
 }
@@ -321,6 +330,50 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.pe-char-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pe-char-row .pe-select {
+  flex: 1;
+}
+
+.pe-stage-select {
+  margin-top: 4px;
+}
+
+.pe-slot-guide {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: #5eead4;
+}
+
+.pe-help-note {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(234, 179, 8, 0.08);
+  border: 1px solid rgba(234, 179, 8, 0.25);
+  font-size: 11px;
+  color: #e6d6a8;
+  line-height: 1.4;
+}
+
+.pe-deal-price-inputs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pe-deal-price-inputs .pe-num-input {
+  width: 60px;
+}
+
+.pe-deal-price-inputs .pe-select {
+  width: 96px;
 }
 
 .pe-char-meta {

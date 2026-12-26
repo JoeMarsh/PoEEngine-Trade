@@ -68,6 +68,35 @@
           mainSkill: b.mainSkill || "",
           pobCode,
           sourceUrl: window.location.origin,
+          savedRecord: {
+            savedId: rec.savedId,
+            build: {
+              id: b.id,
+              title: b.title,
+              name: b.name,
+              ascendancy: b.ascendancy,
+              mainSkill: b.mainSkill,
+              weaponType: b.weaponType,
+              charLevel: b.charLevel,
+              life: b.life,
+              es: b.es,
+            },
+            exportData: {
+              gearSlots: Array.isArray(exp.gearSlots) ? exp.gearSlots : [],
+              levelingStages: Array.isArray(exp.levelingStages)
+                ? exp.levelingStages.map((st) => ({
+                    stage: st.stage,
+                    level: st.level,
+                    label: st.label,
+                    skill: st.skill,
+                    life: st.life,
+                    es: st.es,
+                    gearSlots: Array.isArray(st.gearSlots) ? st.gearSlots : [],
+                    tradeEarlyUniques: Array.isArray(st.tradeEarlyUniques) ? st.tradeEarlyUniques : [],
+                  }))
+                : [],
+            },
+          },
         });
       }
 

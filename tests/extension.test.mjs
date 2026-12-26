@@ -22,6 +22,11 @@ import {
   decodeTrade2Query,
   rankSlotsForUpgrade,
 } from "../extension/src/lib/trade-search.js";
+import {
+  extractTargetGuideFromPoeEngine,
+  matchListingToGuide,
+  selectGuideStageForLevel,
+} from "../extension/src/lib/guide-matcher.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -531,4 +536,75 @@ test("PoE2 1.0 /api/trade2/fetch object modLine ({ description, flags }) and Str
   };
   const resCosmetic = evaluateListingForBuild(accel, withLightRadius, lvl10Profile);
   assert.equal(resCosmetic.unrecognizedLines.length, 0);
+});
+
+test("Target Guide mode auto-selects leveling stage, flags Fits Guide / Guide Unique / Off-Guide Type, and steers searches", async () => {
+  const accel = await getAccel();
+  const lvl10Profile = await buildProfileFromPob(SAMPLE_POB_XML.replace('level="92"', 'level="10"'));
+
+  const mockPoeEngineSaved = {
+    savedId: "spark_stormweaver",
+    build: { id: "spark_stormweaver", title: "Spark Stormweaver", ascendancy: "Stormweaver", mainSkill: "Spark" },
+    exportData: {
+      levelingStages: [
+        {
+          stage: 1,
+          level: 15,
+          label: "Act 1–2 (Lv 15)",
+          skill: "Spark",
+          life: 320,
+          es: 280,
+          gearSlots: [
+            { slot: "Weapon 1", name: "Engine Wand", base: "Siphoning Wand", rarity: "RARE", mods: ["+1 to Level of all Lightning Spell Skills"] },
+            { slot: "Weapon 2", name: "Engine Focus", base: "Antler Focus", rarity: "RARE", mods: ["+24 to maximum Energy Shield"] },
+          ],
+          tradeEarlyUniques: [
+            { name: "Leopold's Applause", slot: "Gloves", reqLevel: 0, divines: 0.2 },
+          ],
+        },
+        {
+          stage: 2,
+          level: 85,
+          label: "Endgame (Lv 85)",
+          skill: "Spark",
+          life: 1600,
+          es: 4500,
+          gearSlots: [
+            { slot: "Weapon 1", name: "Endgame Wand", base: "Dueling Wand", rarity: "RARE", mods: ["+3 to Level of all Lightning Spell Skills"] },
+          ],
+          tradeEarlyUniques: [],
+        },
+      ],
+    },
+  };
+
+  const guide = extractTargetGuideFromPoeEngine(mockPoeEngineSaved);
+  assert.equal(guide.stages.length, 2);
+
+  // Lv 10 character should auto-pick Stage 1 (Lv 15), not Endgame (Lv 85)
+  const picked = selectGuideStageForLevel(guide, 10);
+  assert.equal(picked.index, 0);
+  assert.equal(picked.stage.level, 15);
+
+  // Wand listing matches guide; Two-Hand Mace listing flags Off-Guide Type; Leopold's Applause flags Leveling Unique
+  const wandParsed = accel.parseItem("Item Class: Wands\nRarity: Rare\nSpark Rod\nSiphoning Wand\n--------\n15% increased Cast Speed\n");
+  assert.equal(matchListingToGuide({ matchedSlot: "Weapon 1" }, wandParsed, picked.stage).status, "fit");
+
+  const maceParsed = accel.parseItem("Item Class: Two Hand Maces\nRarity: Rare\nClub\nOak Greathammer\n--------\n40% increased Physical Damage\n");
+  assert.equal(matchListingToGuide({ matchedSlot: "Weapon 1" }, maceParsed, picked.stage).status, "off_weapon");
+
+  const uniqParsed = accel.parseItem("Item Class: Gloves\nRarity: Unique\nLeopold's Applause\nEmbroidered Gloves\n--------\n+30 to maximum Energy Shield\n");
+  assert.equal(matchListingToGuide({ matchedSlot: "Gloves", itemName: "Leopold's Applause" }, uniqParsed, picked.stage).status, "unique_match");
+
+  // Guide-aware Weapon 1 search should target weapon.wand instead of the character's currently equipped Crossbow!
+  const w1Slot = rankSlotsForUpgrade(accel, lvl10Profile).find((s) => s.slot === "Weapon 1");
+  const guidedSearch = await buildUpgradeSearchUrl(w1Slot, lvl10Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 5,
+    priceCurrency: "exalted",
+    guideStage: picked.stage,
+  });
+  const q = await decodeTrade2Query(guidedSearch.slug);
+  assert.equal(q.filters.type_filters.filters.category.option, "weapon.wand");
+  assert.equal(q.filters.req_filters.filters.lvl.max, 10);
 });

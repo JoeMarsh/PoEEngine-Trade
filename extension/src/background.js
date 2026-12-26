@@ -15,10 +15,16 @@ import {
   DEFAULT_POE2_LEAGUES,
   rankSlotsForUpgrade,
 } from "./lib/trade-search.js";
+import {
+  extractTargetGuideFromBuild,
+  extractTargetGuideFromPoeEngine,
+  selectGuideStageForLevel,
+} from "./lib/guide-matcher.js";
 
 const STORAGE_KEYS = {
   BUILDS: "pe_trade_builds_v1",
   ACTIVE_ID: "pe_trade_active_id_v1",
+  GUIDES: "pe_trade_guides_v1",
   SETTINGS: "pe_trade_settings_v1",
 };
 
@@ -28,7 +34,13 @@ const DEFAULT_SETTINGS = Object.freeze({
   chaosPerDivine: 45,
   league: DEFAULT_POE2_LEAGUES[0],
   liveAlertMinPct: 5,
-  liveAlertMaxDiv: 10,
+  liveAlertMaxAmount: 10,
+  liveAlertCurrency: "divine",
+  hunterBudgetAmount: null,
+  hunterBudgetCurrency: null,
+  enforceMaxLevel: true,
+  activeGuideId: "",
+  activeGuideStageIdx: null,
   drawerCollapsed: false,
   autoSort: "none",       // none | upgrade | value | dps | ehp
 });
@@ -67,12 +79,49 @@ async function readStorage() {
   const data = await chrome.storage.local.get([
     STORAGE_KEYS.BUILDS,
     STORAGE_KEYS.ACTIVE_ID,
+    STORAGE_KEYS.GUIDES,
     STORAGE_KEYS.SETTINGS,
   ]);
   const builds = Array.isArray(data[STORAGE_KEYS.BUILDS]) ? data[STORAGE_KEYS.BUILDS] : [];
   const activeId = data[STORAGE_KEYS.ACTIVE_ID] || (builds[0]?.id ?? "");
-  const settings = { ...DEFAULT_SETTINGS, ...(data[STORAGE_KEYS.SETTINGS] || {}) };
-  return { builds, activeId, settings };
+  const guides = Array.isArray(data[STORAGE_KEYS.GUIDES]) ? data[STORAGE_KEYS.GUIDES] : [];
+  const rawSettings = data[STORAGE_KEYS.SETTINGS] || {};
+  // Migrate legacy liveAlertMaxDiv gracefully
+  const migrated = { ...rawSettings };
+  if (migrated.liveAlertMaxAmount === undefined && migrated.liveAlertMaxDiv !== undefined) {
+    migrated.liveAlertMaxAmount = Number(migrated.liveAlertMaxDiv);
+    migrated.liveAlertCurrency = "divine";
+  }
+  const settings = { ...DEFAULT_SETTINGS, ...migrated };
+  return { builds, activeId, guides, settings };
+}
+
+async function upsertGuide(guide) {
+  if (!guide || !guide.id) return null;
+  const { guides } = await readStorage();
+  const idx = guides.findIndex((g) => g.id === guide.id);
+  if (idx >= 0) guides.splice(idx, 1);
+  guides.unshift(guide);
+  await chrome.storage.local.set({ [STORAGE_KEYS.GUIDES]: guides.slice(0, 15) });
+  return guide;
+}
+
+function resolveActiveGuideStage(guides, builds, activeBuild, settings, accel) {
+  const gid = String(settings?.activeGuideId || "");
+  if (!gid) return { guide: null, stage: null, stageIndex: -1 };
+  let guide = guides.find((g) => g.id === gid) || null;
+  if (!guide && gid.startsWith("guide_build_")) {
+    const bid = gid.slice("guide_build_".length);
+    const b = builds.find((x) => x.id === bid);
+    if (b) guide = extractTargetGuideFromBuild(b, accel);
+  }
+  if (!guide) return { guide: null, stage: null, stageIndex: -1 };
+  const picked = selectGuideStageForLevel(
+    guide,
+    activeBuild?.level || 95,
+    settings?.activeGuideStageIdx
+  );
+  return { guide, stage: picked?.stage || null, stageIndex: picked?.index ?? -1 };
 }
 
 async function writeBuilds(builds, activeId) {
@@ -159,10 +208,47 @@ async function handleImportBuild(msg) {
 }
 
 async function handleGetState() {
-  const { builds, activeId, settings } = await readStorage();
+  const { builds, activeId, guides, settings } = await readStorage();
   const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
   const accel = await getWasmAccel();
   const slotRankings = activeBuild ? rankSlotsForUpgrade(accel, activeBuild) : [];
+  const { guide: activeGuide, stage: activeGuideStage, stageIndex: activeGuideStageIdx } =
+    resolveActiveGuideStage(guides, builds, activeBuild, settings, accel);
+
+  // Combine PoE Engine multi-stage guides + saved PoB2 builds as selectable Target Guides
+  const availableGuides = [
+    ...guides.map((g) => ({
+      id: g.id,
+      name: g.name,
+      source: g.source,
+      stageCount: g.stages?.length || 1,
+      stages: (g.stages || []).map((s, idx) => ({ index: idx, level: s.level, label: s.label, skill: s.skill })),
+    })),
+    ...builds
+      .filter((b) => b.id !== activeBuild?.id)
+      .map((b) => ({
+        id: `guide_build_${b.id}`,
+        name: `${b.name} (Build Target)`,
+        source: b.source || "pob",
+        stageCount: 1,
+        stages: [{ index: 0, level: b.level || 95, label: `Target (Lv ${b.level || 95})`, skill: b.mainSkill || "" }],
+      })),
+  ];
+
+  // Attach guide slot target hint onto each ranked slot when a Target Guide stage is active
+  const enrichedRankings = slotRankings.map((s) => {
+    const gSlot = activeGuideStage?.gearSlots?.find((g) => g.slot === s.slot);
+    const earlyUniq = (activeGuideStage?.tradeEarlyUniques || []).find((u) => u.slot === s.slot);
+    let guideHint = "";
+    if (gSlot) {
+      guideHint = gSlot.rarity === "UNIQUE"
+        ? `Guide unique: ${gSlot.name}`
+        : (gSlot.tradeSummary || `Guide target: ${gSlot.base || gSlot.slot}`);
+    } else if (earlyUniq) {
+      guideHint = `Guide early unique: ${earlyUniq.name}`;
+    }
+    return { ...s, guideHint };
+  });
 
   return {
     ok: true,
@@ -178,8 +264,24 @@ async function handleGetState() {
       updatedAt: b.updatedAt,
       slotCount: b.equippedSlots?.length || 0,
     })),
+    guides: availableGuides,
+    activeGuide: activeGuide
+      ? {
+          id: activeGuide.id,
+          name: activeGuide.name,
+          stageIndex: activeGuideStageIdx,
+          stage: activeGuideStage
+            ? {
+                level: activeGuideStage.level,
+                label: activeGuideStage.label,
+                skill: activeGuideStage.skill,
+                tradeEarlyUniques: activeGuideStage.tradeEarlyUniques || [],
+              }
+            : null,
+        }
+      : null,
     settings,
-    slotRankings,
+    slotRankings: enrichedRankings,
     wasm: {
       version: accel.version,
       templateCount: accel.templateCount,
@@ -190,19 +292,21 @@ async function handleGetState() {
 }
 
 async function handleEvalBatch(msg) {
-  const { builds, activeId, settings } = await readStorage();
+  const { builds, activeId, guides, settings } = await readStorage();
   const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
   if (!activeBuild) {
     return { ok: false, noBuild: true, error: "Import a character build first." };
   }
 
   const accel = await getWasmAccel();
+  const { stage: guideStage } = resolveActiveGuideStage(guides, builds, activeBuild, settings, accel);
   const listings = Array.isArray(msg.listings) ? msg.listings : [];
   const opts = {
     mode: msg.mode || settings.mode,
     exPerDivine: Number(msg.exPerDivine || settings.exPerDivine || 150),
     chaosPerDivine: Number(msg.chaosPerDivine || settings.chaosPerDivine || 45),
     forcedSlot: msg.forcedSlot || "",
+    guideStage,
   };
 
   const results = {};
@@ -265,12 +369,13 @@ async function handleEvalSingle(msg) {
 }
 
 async function handleBuildSlotSearch(msg) {
-  const { builds, activeId, settings } = await readStorage();
+  const { builds, activeId, guides, settings } = await readStorage();
   const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
   if (!activeBuild) {
     throw new Error("Import a character build first.");
   }
   const accel = await getWasmAccel();
+  const { stage: guideStage } = resolveActiveGuideStage(guides, builds, activeBuild, settings, accel);
   const rankings = rankSlotsForUpgrade(accel, activeBuild);
   const slotInfo = rankings.find((s) => s.slot === msg.slot) || rankings[0];
   if (!slotInfo) {
@@ -285,8 +390,25 @@ async function handleBuildSlotSearch(msg) {
     enforceMaxLevel: msg.enforceMaxLevel !== false,
     exPerDivine: Number(settings.exPerDivine || 150),
     mode: msg.mode || settings.mode,
+    guideStage,
   });
   return { ok: true, ...spec, slotInfo };
+}
+
+async function handleRefreshActiveBuild() {
+  const { builds, activeId } = await readStorage();
+  const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
+  if (!activeBuild) throw new Error("No active build to refresh.");
+  if (!activeBuild.sourceUrl || !/(?:poe\.ninja|pobb\.in)/i.test(activeBuild.sourceUrl)) {
+    throw new Error("This build was pasted manually. Re-paste a fresh PoB code or sync from poe.ninja.");
+  }
+  return handleImportBuild({
+    input: activeBuild.sourceUrl,
+    id: activeBuild.id,
+    name: activeBuild.name,
+    source: activeBuild.source,
+    sourceUrl: activeBuild.sourceUrl,
+  });
 }
 
 async function handleSyncFromPoeEngine(msg) {
@@ -300,8 +422,20 @@ async function handleSyncFromPoeEngine(msg) {
     }
   }
   let syncedCount = 0;
+  let guidesCount = 0;
   let lastSaved = null;
   for (const b of buildsIn.slice(0, 6)) {
+    if (b?.savedRecord) {
+      try {
+        const guide = extractTargetGuideFromPoeEngine(b.savedRecord);
+        if (guide) {
+          await upsertGuide(guide);
+          guidesCount++;
+        }
+      } catch {
+        // ignore guide parse errors
+      }
+    }
     if (!b?.pobCode) continue;
     try {
       const profile = await buildProfileFromPob(b.pobCode, {
@@ -318,7 +452,7 @@ async function handleSyncFromPoeEngine(msg) {
       // skip malformed snapshot
     }
   }
-  return { ok: true, syncedCount, activeBuild: lastSaved };
+  return { ok: true, syncedCount, guidesCount, activeBuild: lastSaved };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -363,6 +497,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       case "BUILD_SLOT_SEARCH_URL":
         return handleBuildSlotSearch(msg);
+
+      case "REFRESH_ACTIVE_BUILD":
+        return handleRefreshActiveBuild();
 
       case "SYNC_FROM_POEENGINE":
         return handleSyncFromPoeEngine(msg);

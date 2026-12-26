@@ -322,6 +322,8 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   const league = String(options.league || DEFAULT_POE2_LEAGUES[0]).trim() || "Standard";
   const priceSpec = buildPriceFilter(options);
   const mode = options.mode || "balanced";
+  const guideStage = options.guideStage || null;
+  const guideSlot = guideStage?.gearSlots?.find((g) => g.slot === slotInfo.slot) || null;
   const charLevel = Number(buildProfile?.level || 0);
   const enforceMaxLevel = options.enforceMaxLevel !== false;
   const maxLevel = Number.isFinite(Number(options.maxLevel)) && Number(options.maxLevel) > 0
@@ -332,16 +334,22 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   const isLeveling = maxLevel > 0 && maxLevel <= 75;
 
   const stats = buildProfile?.stats || {};
-  const isAttack = Number(stats.is_attack ?? 1) !== 0;
-  const isEsHeavy = Number(stats.energy_shield || 0) > Number(stats.life || 0) * 0.45;
+  const isAttack = guideStage ? Boolean(guideStage.isAttack) : (Number(stats.is_attack ?? 1) !== 0);
+  const isEsHeavy = guideStage
+    ? Boolean(guideStage.isEsHeavy)
+    : (Number(stats.energy_shield || 0) > Number(stats.life || 0) * 0.45);
   const isCrit = Number(stats.crit_chance || 0) >= 25;
   const needsChaosRes = !isEarlyLeveling && Number(buildProfile?.resistances?.chaos ?? 0) < 60;
 
-  // Unique slot: search exact unique name within budget & level
-  if (slotInfo.rarity === "UNIQUE" && slotInfo.name) {
+  // Target Guide Unique override (or equipped Unique slot): search exact unique name within budget & level
+  const targetUniqueName = (guideSlot?.rarity === "UNIQUE" && guideSlot.name)
+    ? guideSlot.name
+    : (slotInfo.rarity === "UNIQUE" && slotInfo.name ? slotInfo.name : "");
+
+  if (targetUniqueName) {
     const query = {
       status: { option: "available" },
-      name: slotInfo.name.replace(/^Foulborn\s+/i, "").trim(),
+      name: targetUniqueName.replace(/^Foulborn\s+/i, "").trim(),
       filters: {},
       stats: [{ type: "and", filters: [] }],
     };
@@ -358,15 +366,20 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     return {
       url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
       slug,
-      summary: `Unique: ${slotInfo.name}${maxLevel > 0 ? ` (≤ Lv ${maxLevel})` : ""}${priceSpec.label ? ` (${priceSpec.label})` : ""}`,
+      summary: `Unique: ${targetUniqueName}${maxLevel > 0 ? ` (≤ Lv ${maxLevel})` : ""}${priceSpec.label ? ` (${priceSpec.label})` : ""}`,
       query,
     };
   }
 
+  // If Target Guide specifies a weapon/offhand category for this stage, search that target category!
+  const effectiveCategory = (guideSlot?.category && (slotInfo.slot === "Weapon 1" || slotInfo.slot === "Weapon 2"))
+    ? guideSlot.category
+    : slotInfo.category;
+
   const filters = {
     type_filters: {
       filters: {
-        category: { option: slotInfo.category },
+        category: { option: effectiveCategory },
         rarity: { option: "nonunique" },
       },
     },
@@ -392,7 +405,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   const m = slotInfo.metrics || {};
 
   // Slot-specific practical floor filters scaled to character level so leveling searches return real equippable upgrades
-  if (slotInfo.category === "armour.boots") {
+  if (effectiveCategory === "armour.boots") {
     const levelMsCap = maxLevel > 0 && maxLevel <= 20
       ? 10
       : (isEarlyLeveling ? 15 : (maxLevel > 0 && maxLevel <= 55 ? 20 : 25));
@@ -403,9 +416,9 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     }
   }
 
-  if (slotInfo.category.startsWith("weapon.")) {
-    if (isAttack && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(slotInfo.category)) {
-      if (m.weaponDps > 20) {
+  if (effectiveCategory.startsWith("weapon.")) {
+    if (isAttack && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(effectiveCategory)) {
+      if (m.weaponDps > 20 && effectiveCategory === slotInfo.category) {
         const dpsFloor = Math.round(m.weaponDps * (isEarlyLeveling ? 1.1 : 1.05));
         equipFilters.dps = { min: dpsFloor };
         summaryParts.push(`≥${dpsFloor} DPS`);

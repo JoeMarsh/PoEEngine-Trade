@@ -19,12 +19,21 @@
   let state = {
     activeBuild: null,
     builds: [],
+    guides: [],
+    activeGuide: null,
     settings: {
       mode: "balanced",
       exPerDivine: 150,
-      league: "Forbidden Rites",
+      chaosPerDivine: 45,
+      league: "Conquerors of Wraeclast",
       liveAlertMinPct: 5,
-      liveAlertMaxDiv: 10,
+      liveAlertMaxAmount: 10,
+      liveAlertCurrency: "divine",
+      hunterBudgetAmount: null,
+      hunterBudgetCurrency: null,
+      enforceMaxLevel: true,
+      activeGuideId: "",
+      activeGuideStageIdx: null,
       drawerCollapsed: false,
       autoSort: "none",
     },
@@ -35,9 +44,6 @@
   let flushTimer = null;
   let forcedSlot = "";
   let currentSort = "none";
-  let hunterBudgetAmount = null;   // null = auto (5 Ex for leveling <=60, 5 Div for endgame)
-  let hunterBudgetCurrency = null; // null | "any" | "relative" | "exalted" | "divine" | "chaos" | "alch" | "regal" | "vaal" | "annul" | "aug" | "transmute"
-  let enforceMaxLevel = true;
   let activeDrawerTab = "hunter"; // hunter | import | settings
 
   const CURRENCY_OPTIONS = [
@@ -265,10 +271,30 @@
     }
   }
 
+  function dealMaxDivines() {
+    const amt = Number(state.settings.liveAlertMaxAmount ?? state.settings.liveAlertMaxDiv ?? 10);
+    if (!Number.isFinite(amt) || amt <= 0) return 0;
+    const cur = String(state.settings.liveAlertCurrency || "divine").toLowerCase();
+    const exRate = Math.max(1, Number(state.settings.exPerDivine || 150));
+    const chaosRate = Math.max(1, Number(state.settings.chaosPerDivine || 45));
+    const mult = {
+      divine: 1,
+      exalted: 1 / exRate,
+      chaos: 1 / chaosRate,
+      alch: 1 / 400,
+      regal: 1 / 300,
+      vaal: 1 / 200,
+      annul: 1 / 30,
+      aug: 1 / 1500,
+      transmute: 1 / 2000,
+    }[cur] ?? 1;
+    return amt * mult;
+  }
+
   function isDealGem(res) {
     if (!res?.ok) return false;
     const minPct = Number(state.settings.liveAlertMinPct || 5);
-    const maxDiv = Number(state.settings.liveAlertMaxDiv || 10);
+    const maxDiv = dealMaxDivines();
     const hasHighBreaker = (res.buildBreakers || []).some((w) => w.severity === "high");
     if (hasHighBreaker) return false;
     if (res.compositePct < minPct) return false;
@@ -312,7 +338,10 @@
       ? `<span class="pe-pill pe-pill-warn">⛔ Can't equip</span>`
       : "";
     const dealTag = !cantEquip && isDealGem(res)
-      ? `<span class="pe-pill pe-pill-deal" title="Meets your upgrade & budget alert threshold">★ DEAL</span>`
+      ? `<span class="pe-pill pe-pill-deal" title="★ DEAL: ≥ +${Number(state.settings.liveAlertMinPct || 5)}% upgrade, within your max Deal price, and zero build-breakers (configure in Rates & Deals)">★ DEAL</span>`
+      : "";
+    const guideTag = res.guideMatch
+      ? `<span class="pe-pill ${res.guideMatch.status === "off_weapon" ? "pe-pill-warn" : "pe-pill-guide"}" title="${esc(res.guideMatch.detail)}">${esc(res.guideMatch.label)}</span>`
       : "";
     const slotTag = res.matchedSlot
       ? `<span class="pe-pill pe-pill-slot">vs ${esc(res.matchedSlot)}</span>`
@@ -362,6 +391,7 @@
         </div>
         ${res.weaponPreview?.active ? `<div class="pe-detail-line">Weapon local DPS: <strong>${Math.round(res.weaponPreview.oldDps)} → ${Math.round(res.weaponPreview.candDps)}</strong> (${fmtSignedPct(res.weaponPreview.ratioPct)})</div>` : ""}
         ${statDiffItems.length ? `<div class="pe-diff-grid">${statDiffItems.map(([k, v, pos]) => `<span class="pe-diff-item"><span>${esc(k)}</span><strong class="${pos ? "pe-pos" : "pe-neg"}">${esc(v)}</strong></span>`).join("")}</div>` : ""}
+        ${res.guideMatch ? `<div class="pe-detail-line pe-guide-line">${esc(res.guideMatch.label)} — ${esc(res.guideMatch.detail)}</div>` : ""}
         ${res.craftPotential ? `<div class="pe-detail-line pe-craft-line">✨ Craft potential: <strong>${fmtSignedPct(res.craftPotential.compositePct)}</strong> (${esc(res.craftPotential.notes.join(" + "))})</div>` : ""}
         ${(res.buildBreakers || []).length ? `<ul class="pe-breaker-list">${res.buildBreakers.map((w) => `<li>⚠ ${esc(w.detail)}</li>`).join("")}</ul>` : ""}
         ${res.needsExactPob ? `<div class="pe-detail-line pe-exact-line">⚡ ${esc((res.exactReasons || []).join(" · "))}</div>` : ""}
@@ -377,6 +407,7 @@
       <div class="pe-strip-row">
         ${dealTag}
         ${cantEquipTag}
+        ${guideTag}
         <span class="pe-pill ${scoreTone}"><strong>${fmtSignedPct(score)}</strong></span>
         <span class="pe-pill pe-pill-metrics">
           DPS <strong class="${dpsTone}">${fmtSignedPct(res.dpsPct)}</strong>
@@ -498,6 +529,7 @@
                 <span class="pe-slot-item">${esc(s.name)}</span>
               </div>
               <div class="pe-slot-reason">${esc(s.reason)}</div>
+              ${s.guideHint ? `<div class="pe-slot-guide">🎯 ${esc(s.guideHint)}</div>` : ""}
             </div>
             <button type="button" class="pe-search-btn" data-pe-hunt-slot="${esc(s.slot)}">Search ↗</button>
           </div>
@@ -506,8 +538,9 @@
 
     const charLvl = Number(b?.level || 0);
     const isLevelingChar = charLvl > 0 && charLvl <= 60;
-    const effCurrency = hunterBudgetCurrency ?? (isLevelingChar ? "exalted" : "divine");
-    const effAmount = hunterBudgetAmount ?? (isLevelingChar ? 5 : 5);
+    const effCurrency = state.settings.hunterBudgetCurrency ?? (isLevelingChar ? "exalted" : "divine");
+    const effAmount = state.settings.hunterBudgetAmount ?? 5;
+    const enforceMaxLevel = state.settings.enforceMaxLevel !== false;
     const quickPresets = isLevelingChar
       ? [
           { amt: 2, cur: "alch", label: "2 Alch" },
@@ -530,6 +563,24 @@
       ? `<label class="pe-level-toggle"><input type="checkbox" id="peEnforceMaxLevel" ${enforceMaxLevel ? "checked" : ""} /><span>Cap search to my level (≤ Lv ${charLvl})</span></label>`
       : "";
 
+    const canRefreshChar = Boolean(b?.sourceUrl && /(?:poe\.ninja|pobb\.in)/i.test(b.sourceUrl));
+    const guideOptions = [
+      `<option value="">None (current gear only)</option>`,
+      ...(state.guides || []).map(
+        (g) => `<option value="${esc(g.id)}" ${state.settings.activeGuideId === g.id ? "selected" : ""}>🎯 ${esc(g.name)} (${g.stageCount} stage${g.stageCount === 1 ? "" : "s"})</option>`
+      ),
+    ].join("");
+    const activeGuideFull = (state.guides || []).find((g) => g.id === state.settings.activeGuideId) || null;
+    const stageSelectHtml = activeGuideFull && activeGuideFull.stages.length > 1
+      ? `<select id="peGuideStageSelect" class="pe-select pe-stage-select" title="Leveling stage">
+          <option value="auto" ${state.settings.activeGuideStageIdx === null || state.settings.activeGuideStageIdx === undefined ? "selected" : ""}>Auto Stage (${esc(state.activeGuide?.stage?.label || "Match Lv")})</option>
+          ${activeGuideFull.stages.map((st) => `<option value="${st.index}" ${state.settings.activeGuideStageIdx === st.index ? "selected" : ""}>${esc(st.label)}${st.skill ? ` · ${esc(st.skill)}` : ""}</option>`).join("")}
+        </select>`
+      : "";
+
+    const dealCur = String(state.settings.liveAlertCurrency || "divine");
+    const dealAmt = Number(state.settings.liveAlertMaxAmount ?? 10);
+
     root.innerHTML = `
       <div class="pe-drawer-head">
         <div class="pe-brand">
@@ -544,7 +595,10 @@
 
       <div class="pe-drawer-bar">
         ${b ? `
-          <select id="peBuildSelect" class="pe-select" title="Active character">${buildsOptions}</select>
+          <div class="pe-char-row">
+            <select id="peBuildSelect" class="pe-select" title="Active character">${buildsOptions}</select>
+            ${canRefreshChar ? `<button type="button" id="peRefreshChar" class="pe-icon-btn" title="Re-fetch latest character from ${esc(b.source)}">↻</button>` : ""}
+          </div>
           <div class="pe-char-meta">
             <span>${esc(b.ascendancy || b.className || "PoE2")} Lv ${b.level || 95}</span>
             <span>Life ${Math.round(b.stats?.life || 0).toLocaleString()} · ES ${Math.round(b.stats?.energy_shield || 0).toLocaleString()}</span>
@@ -559,7 +613,7 @@
           <select id="peSortSelect" class="pe-select">
             <option value="none" ${currentSort === "none" ? "selected" : ""}>Trade Default</option>
             <option value="upgrade" ${currentSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
-            <option value="value" ${currentSort === "value" ? "selected" : ""}>Best % / Divine</option>
+            <option value="value" ${currentSort === "value" ? "selected" : ""}>Best % / Value</option>
             <option value="dps" ${currentSort === "dps" ? "selected" : ""}>Best DPS %</option>
             <option value="ehp" ${currentSort === "ehp" ? "selected" : ""}>Best EHP %</option>
           </select>
@@ -576,6 +630,13 @@
           <span>Slot Compare</span>
           <select id="peSlotOverride" class="pe-select">${slotOptions}</select>
         </label>
+        ${(state.guides || []).length ? `
+          <label class="pe-field pe-field-full">
+            <span>Target Guide (Optional)</span>
+            <select id="peGuideSelect" class="pe-select">${guideOptions}</select>
+            ${stageSelectHtml}
+          </label>
+        ` : ""}
       </div>
 
       <div class="pe-tabs">
@@ -610,6 +671,7 @@
 
       <div class="pe-tab-body" ${activeDrawerTab === "settings" ? "" : "hidden"}>
         <div class="pe-settings-stack">
+          <div class="pe-help-note"><strong>★ DEAL</strong> highlights items beating your min upgrade % under your max Deal price with zero build-breakers.</div>
           <label class="pe-setting-row">
             <span>Exalted per 1 Divine</span>
             <input type="number" id="peExRate" class="pe-num-input" min="1" max="2000" value="${Number(state.settings.exPerDivine || 150)}" />
@@ -622,10 +684,15 @@
             <span>★ Deal min upgrade (%)</span>
             <input type="number" id="peDealMinPct" class="pe-num-input" min="1" max="100" value="${Number(state.settings.liveAlertMinPct || 5)}" />
           </label>
-          <label class="pe-setting-row">
-            <span>★ Deal max price (Div)</span>
-            <input type="number" id="peDealMaxDiv" class="pe-num-input" min="0" max="500" value="${Number(state.settings.liveAlertMaxDiv || 10)}" />
-          </label>
+          <div class="pe-setting-row">
+            <span>★ Deal max price</span>
+            <div class="pe-deal-price-inputs">
+              <input type="number" id="peDealMaxAmt" class="pe-num-input" min="0" max="5000" value="${dealAmt}" />
+              <select id="peDealMaxCur" class="pe-select">
+                ${CURRENCY_OPTIONS.filter(([id]) => id !== "any" && id !== "relative").map(([id, lbl]) => `<option value="${id}" ${dealCur === id ? "selected" : ""}>${lbl}</option>`).join("")}
+              </select>
+            </div>
+          </div>
           <button type="button" id="peSaveSettings" class="pe-primary-btn">Apply & Rescore Page</button>
         </div>
       </div>
@@ -669,28 +736,56 @@
       });
     });
 
-    root.querySelector("#peBudgetAmt")?.addEventListener("change", (e) => {
-      hunterBudgetAmount = Math.max(1, Number(e.target.value || 1));
+    root.querySelector("#peRefreshChar")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "…";
+      try {
+        const resp = await chrome.runtime.sendMessage({ type: "REFRESH_ACTIVE_BUILD" });
+        if (resp?.ok) {
+          await initState(true);
+        } else {
+          const el = document.getElementById("pe-scored-summary");
+          if (el) el.textContent = `⚠ ${resp?.error || "Refresh failed"}`;
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "↻";
+      }
     });
 
-    root.querySelector("#peBudgetCur")?.addEventListener("change", (e) => {
-      hunterBudgetCurrency = e.target.value;
-      if (hunterBudgetCurrency !== "any" && (!hunterBudgetAmount || hunterBudgetAmount <= 0)) {
-        hunterBudgetAmount = 5;
-      }
-      renderDrawer(root);
+    root.querySelector("#peGuideSelect")?.addEventListener("change", async (e) => {
+      await updateSettings({ activeGuideId: e.target.value, activeGuideStageIdx: null }, true);
+      await initState(true);
+    });
+
+    root.querySelector("#peGuideStageSelect")?.addEventListener("change", async (e) => {
+      const val = e.target.value === "auto" ? null : Number(e.target.value);
+      await updateSettings({ activeGuideStageIdx: val }, true);
+      await initState(true);
+    });
+
+    root.querySelector("#peBudgetAmt")?.addEventListener("change", async (e) => {
+      const amt = Math.max(1, Number(e.target.value || 1));
+      await updateSettings({ hunterBudgetAmount: amt }, false);
+    });
+
+    root.querySelector("#peBudgetCur")?.addEventListener("change", async (e) => {
+      const cur = e.target.value;
+      const amt = cur === "any" ? 0 : Math.max(1, Number(state.settings.hunterBudgetAmount || 5));
+      await updateSettings({ hunterBudgetCurrency: cur, hunterBudgetAmount: amt }, false);
     });
 
     root.querySelectorAll("[data-pe-preset-cur]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        hunterBudgetAmount = Number(btn.getAttribute("data-pe-preset-amt") || 0);
-        hunterBudgetCurrency = btn.getAttribute("data-pe-preset-cur") || "any";
-        renderDrawer(root);
+      btn.addEventListener("click", async () => {
+        const amt = Number(btn.getAttribute("data-pe-preset-amt") || 0);
+        const cur = btn.getAttribute("data-pe-preset-cur") || "any";
+        await updateSettings({ hunterBudgetAmount: amt, hunterBudgetCurrency: cur }, false);
       });
     });
 
-    root.querySelector("#peEnforceMaxLevel")?.addEventListener("change", (e) => {
-      enforceMaxLevel = Boolean(e.target.checked);
+    root.querySelector("#peEnforceMaxLevel")?.addEventListener("change", async (e) => {
+      await updateSettings({ enforceMaxLevel: Boolean(e.target.checked) }, false);
     });
 
     root.querySelectorAll("[data-pe-hunt-slot]").forEach((btn) => {
@@ -698,10 +793,11 @@
         const slot = btn.getAttribute("data-pe-hunt-slot");
         const charLvl = Number(state.activeBuild?.level || 0);
         const isLeveling = charLvl > 0 && charLvl <= 60;
-        const priceCurrency = hunterBudgetCurrency ?? (isLeveling ? "exalted" : "divine");
+        const priceCurrency = state.settings.hunterBudgetCurrency ?? (isLeveling ? "exalted" : "divine");
         const maxPrice = priceCurrency === "any"
           ? 0
-          : Math.max(1, Number(root.querySelector("#peBudgetAmt")?.value || hunterBudgetAmount || 5));
+          : Math.max(1, Number(root.querySelector("#peBudgetAmt")?.value || state.settings.hunterBudgetAmount || 5));
+        const enforceLvl = state.settings.enforceMaxLevel !== false;
         btn.disabled = true;
         btn.textContent = "...";
         try {
@@ -711,7 +807,7 @@
             league: detectLeagueFromPath(),
             maxPrice,
             priceCurrency,
-            enforceMaxLevel,
+            enforceMaxLevel: enforceLvl,
             mode: state.settings.mode,
           });
           if (resp?.ok && resp.url) {
@@ -746,8 +842,12 @@
       const exPerDivine = Math.max(1, Number(root.querySelector("#peExRate")?.value || 150));
       const chaosPerDivine = Math.max(1, Number(root.querySelector("#peChaosRate")?.value || 45));
       const liveAlertMinPct = Math.max(1, Number(root.querySelector("#peDealMinPct")?.value || 5));
-      const liveAlertMaxDiv = Math.max(0, Number(root.querySelector("#peDealMaxDiv")?.value || 10));
-      await updateSettings({ exPerDivine, chaosPerDivine, liveAlertMinPct, liveAlertMaxDiv }, true);
+      const liveAlertMaxAmount = Math.max(0, Number(root.querySelector("#peDealMaxAmt")?.value || 0));
+      const liveAlertCurrency = root.querySelector("#peDealMaxCur")?.value || "divine";
+      await updateSettings(
+        { exPerDivine, chaosPerDivine, liveAlertMinPct, liveAlertMaxAmount, liveAlertCurrency },
+        true
+      );
     });
   }
 

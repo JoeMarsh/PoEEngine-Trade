@@ -6,6 +6,7 @@ import {
   inferCandidateSlots,
   normalizeTradeItemText,
 } from "./wasm-accel.js";
+import { matchListingToGuide } from "./guide-matcher.js";
 
 const FRAME_TYPE_RARITY = {
   0: "Normal",
@@ -713,6 +714,14 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
       )
     : [];
 
+  const guideMatch = options.guideStage
+    ? matchListingToGuide(
+        { matchedSlot: bestResult.slotName, itemName: candParsed.name || candParsed.base_name },
+        candParsed,
+        options.guideStage
+      )
+    : null;
+
   return {
     ok: true,
     id: listing.id || "",
@@ -744,6 +753,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     weaponPreview: bestResult.weaponPreview,
     buildBreakers: bestResult.buildBreakers,
     craftPotential,
+    guideMatch,
     needsExactPob,
     exactReasons,
     unrecognizedLines: meaningfulUnrec,
