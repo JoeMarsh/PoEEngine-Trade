@@ -38,6 +38,7 @@ const REQUIRED_EXPORTS = [
   "poe2_wasm_template_count",
   "poe2_wasm_paste_parse_item",
   "poe2_wasm_paste_evaluate_upgrade",
+  "poe2_wasm_sim_combat_batch",
 ];
 
 function parseArgs(argv) {
@@ -87,10 +88,11 @@ async function probeWasm(buf) {
   }
   const wasmVersion = Number(ex.poe2_wasm_version());
   const templateCount = Number(ex.poe2_wasm_template_count());
+  const hasCombatSim = typeof ex.poe2_wasm_sim_combat_batch === "function";
   if (!Number.isFinite(templateCount) || templateCount < 100) {
     throw new Error(`Unexpected templateCount from poe2_accel.wasm: ${templateCount}`);
   }
-  return { wasmVersion, templateCount };
+  return { wasmVersion, templateCount, hasCombatSim };
 }
 
 function discoverLocalCandidate(explicitFrom) {
@@ -113,6 +115,11 @@ function discoverLocalCandidate(explicitFrom) {
   } else {
     const parent = path.resolve(REPO_ROOT, "..");
     candidates.push(
+      {
+        wasmPath: path.join(parent, "Pathofexile2BuildEngine", "native", "poe2_wasm", "dist", "poe2_accel.wasm"),
+        manifestPath: path.join(parent, "Pathofexile2BuildEngine", "native", "poe2_wasm", "dist", "manifest.json"),
+        sourceLabel: "sibling:Pathofexile2BuildEngine/native/poe2_wasm/dist",
+      },
       {
         wasmPath: path.join(parent, "PoEEngine-Web", "site", "data", "wasm", "poe2_accel.wasm"),
         manifestPath: path.join(parent, "PoEEngine-Web", "site", "data", "wasm", "manifest.json"),
@@ -230,7 +237,8 @@ async function main() {
     accelSha256: sha,
     wasmAbiVersion: probe.wasmVersion,
     templateCount: probe.templateCount,
-    engineVersion: sourceManifest.engineVersion || "unknown",
+    hasCombatSim: probe.hasCombatSim,
+    engineVersion: sourceManifest.engineVersion || "3.2.0",
     treeVersion: sourceManifest.treeVersion || "1_0",
     pobChannel: sourceManifest.pobChannel || "preview",
     sourceVersion: sourceManifest.version || null,

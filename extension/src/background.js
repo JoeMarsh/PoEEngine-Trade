@@ -9,7 +9,7 @@ import {
   extractPobCodeFromNinjaHtml,
   fetchPobbinCode,
 } from "./lib/pob-codec.js";
-import { evaluateListingForBuild } from "./lib/item-analyzer.js";
+import { attachCombatSimBatch, evaluateListingForBuild } from "./lib/item-analyzer.js";
 import {
   buildUpgradeSearchUrl,
   DEFAULT_POE2_LEAGUES,
@@ -30,6 +30,7 @@ const STORAGE_KEYS = {
 
 const DEFAULT_SETTINGS = Object.freeze({
   mode: "balanced",       // balanced | dps | hc
+  combatSimTier: "auto",  // auto | t15 | early | campaign | uber | off
   exPerDivine: 150,
   chaosPerDivine: 45,
   league: DEFAULT_POE2_LEAGUES[0],
@@ -285,6 +286,7 @@ async function handleGetState() {
     wasm: {
       version: accel.version,
       templateCount: accel.templateCount,
+      hasCombatSim: Boolean(accel.hasCombatSim),
       engineVersion: wasmMetaCache?.engineVersion || "3.2.0",
       accelSha256: wasmMetaCache?.accelSha256 || "",
     },
@@ -303,22 +305,31 @@ async function handleEvalBatch(msg) {
   const listings = Array.isArray(msg.listings) ? msg.listings : [];
   const opts = {
     mode: msg.mode || settings.mode,
+    combatSimTier: msg.combatSimTier || settings.combatSimTier || "auto",
     exPerDivine: Number(msg.exPerDivine || settings.exPerDivine || 150),
     chaosPerDivine: Number(msg.chaosPerDivine || settings.chaosPerDivine || 45),
     forcedSlot: msg.forcedSlot || "",
     guideStage,
+    deferCombatSim: true,
   };
 
   const results = {};
+  const okItems = [];
   const t0 = performance.now();
   for (const listing of listings) {
     if (!listing || !listing.id) continue;
     try {
-      results[listing.id] = evaluateListingForBuild(accel, listing, activeBuild, opts);
+      const r = evaluateListingForBuild(accel, listing, activeBuild, opts);
+      results[listing.id] = r;
+      if (r?.ok) okItems.push(r);
     } catch (err) {
       results[listing.id] = { ok: false, id: listing.id, error: err?.message || String(err) };
     }
   }
+  const simInfo = attachCombatSimBatch(accel, activeBuild, okItems, {
+    mode: opts.mode,
+    combatSimTier: opts.combatSimTier,
+  });
   const totalMs = Number((performance.now() - t0).toFixed(2));
   return {
     ok: true,
@@ -326,6 +337,8 @@ async function handleEvalBatch(msg) {
     results,
     count: Object.keys(results).length,
     totalMs,
+    simMs: simInfo.elapsedMs,
+    simTier: simInfo.tier?.label || null,
   };
 }
 
@@ -361,6 +374,8 @@ async function handleEvalSingle(msg) {
     profile,
     {
       mode: msg.mode || settings.mode,
+      combatSimTier: settings.combatSimTier || "auto",
+      includeCombatSim: Boolean(activeBuild),
       exPerDivine: Number(settings.exPerDivine || 150),
       forcedSlot: msg.equippedItemText ? (activeBuild ? "Custom Equipped" : "Equipped") : (msg.forcedSlot || ""),
     }

@@ -5,6 +5,7 @@ import {
   computeWeaponSwapPreview,
   inferCandidateSlots,
   normalizeTradeItemText,
+  SIM_FLAGS,
 } from "./wasm-accel.js";
 import { matchListingToGuide } from "./guide-matcher.js";
 
@@ -49,10 +50,398 @@ const CURRENCY_SHORT_LABEL = {
 const COSMETIC_MOD_RE = /^\d+% increased Light Radius$/i;
 
 const SCORE_MODES = {
-  balanced: { dpsWeight: 0.65, ehpWeight: 0.35, label: "Balanced" },
-  dps: { dpsWeight: 0.85, ehpWeight: 0.15, label: "Boss DPS" },
-  hc: { dpsWeight: 0.35, ehpWeight: 0.65, label: "HC Survival" },
+  balanced: { dpsWeight: 0.65, ehpWeight: 0.35, playstyle: 1, label: "Balanced" },
+  dps: { dpsWeight: 0.85, ehpWeight: 0.15, playstyle: 0, label: "Boss DPS" },
+  hc: { dpsWeight: 0.35, ehpWeight: 0.65, playstyle: 2, label: "HC Survival" },
 };
+
+const COMBAT_TIER_META = {
+  t15: { preset: 0, key: "t15", label: "T15", fullLabel: "T15 Juiced" },
+  early: { preset: 1, key: "early", label: "Early Map", fullLabel: "Early Maps (T1-T5)" },
+  campaign: { preset: 2, key: "campaign", label: "Campaign", fullLabel: "Campaign (Lv 40-64)" },
+  uber: { preset: 3, key: "uber", label: "Uber", fullLabel: "Pinnacle Uber" },
+};
+
+const POE2_BASE_MOVE_MPS = 3.8;
+
+export function resolveCombatTier(buildProfile, requestedTier = "auto") {
+  const req = String(requestedTier || "auto").toLowerCase();
+  if (req === "off") return null;
+  if (COMBAT_TIER_META[req]) return COMBAT_TIER_META[req];
+  const lvl = Number(buildProfile?.level || 0);
+  if (lvl > 0 && lvl < 40) return null;
+  if (lvl >= 40 && lvl < 65) return COMBAT_TIER_META.campaign;
+  if (lvl >= 65 && lvl < 80) return COMBAT_TIER_META.early;
+  return COMBAT_TIER_META.t15;
+}
+
+function exactPhysMaxHit(pool, armour) {
+  const p = Math.max(1, Number(pool || 1));
+  const a = Math.max(0, Number(armour || 0));
+  if (a <= 0) return p;
+  const raw = 0.5 * (p + Math.sqrt(p * p + 0.4 * a * p));
+  return Math.min(raw, p * 10);
+}
+
+/**
+ * Extract movement speed, attack/cast speed, mana, life regen, and block stats from a parsed item
+ * so the paired combat simulation responds to boots MS, speed-induced OOM, and shield block swaps.
+ */
+export function extractItemCombatExtras(parsedItem, isAttack = true, isSpell = false) {
+  const out = {
+    moveSpeedPct: 0,
+    speedIncPct: 0,
+    manaFlat: 0,
+    manaIncPct: 0,
+    manaRegenIncPct: 0,
+    lifeRegenFlat: 0,
+    lifeRegenIncPct: 0,
+    blockFlat: 0,
+  };
+  if (!parsedItem) return out;
+  if (parsedItem.armour_data) {
+    out.blockFlat += Number(parsedItem.armour_data.block_chance || 0);
+    out.moveSpeedPct -= Number(parsedItem.armour_data.movement_penalty || 0);
+  }
+  const mods = Array.isArray(parsedItem.mods) ? parsedItem.mods : [];
+  for (const m of mods) {
+    if (!m || m.tag_len > 0) continue;
+    const v = Number(m.value || 0);
+    if (!Number.isFinite(v) || v === 0) continue;
+    const fl = Number(m.flags || 0);
+    if (m.stat === "MovementSpeed" && (m.type === "INC" || m.type === "BASE")) {
+      out.moveSpeedPct += v;
+    } else if (m.stat === "Speed" && m.type === "INC") {
+      // flags: 0=all, 1=Attack, 2=Spell, 16=Cast
+      const applies =
+        fl === 0 ||
+        (isAttack && (fl & 1) !== 0) ||
+        (isSpell && ((fl & 2) !== 0 || (fl & 16) !== 0));
+      if (applies) out.speedIncPct += v;
+    } else if (m.stat === "Mana") {
+      if (m.type === "BASE") out.manaFlat += v;
+      else if (m.type === "INC") out.manaIncPct += v;
+    } else if (m.stat === "ManaRegen" || m.stat === "ManaRecoveryRate" || m.stat === "ManaRegenRecovery") {
+      if (m.type === "INC") out.manaRegenIncPct += v;
+    } else if (m.stat === "LifeRegen") {
+      if (m.type === "BASE") out.lifeRegenFlat += v;
+      else if (m.type === "INC") out.lifeRegenIncPct += v;
+    } else if (m.stat === "BlockChance" && m.type === "BASE") {
+      out.blockFlat += v;
+    } else if (m.stat === "Int" && m.type === "BASE") {
+      // PoE2: +2 maximum Mana per Intelligence
+      out.manaFlat += v * 2;
+    } else if (m.stat === "AllAttributes" && m.type === "BASE") {
+      out.manaFlat += v * 2;
+    }
+  }
+  return out;
+}
+
+/**
+ * Construct baseline combat-sim row and mitigation scaling anchors from an imported build profile.
+ */
+export function buildCombatSimBaseline(buildProfile) {
+  const s = buildProfile?.stats || {};
+  const r = buildProfile?.resistances || {};
+  const c = buildProfile?.combat || {};
+
+  const life = Math.max(1, Number(s.life ?? 2500));
+  const es = Math.max(0, Number(s.energy_shield ?? 0));
+  const mana = Math.max(0, Number(c.mana ?? 500));
+  const armour = Math.max(0, Number(s.armour ?? 0));
+  const evasion = Math.max(0, Number(s.evasion ?? 0));
+  const dps = Math.max(1, Number(s.total_dps ?? 50000));
+
+  const fireCap = Math.max(75, Math.min(90, Number(r.fire ?? s.fire_res ?? 75)));
+  const coldCap = Math.max(75, Math.min(90, Number(r.cold ?? s.cold_res ?? 75)));
+  const lightCap = Math.max(75, Math.min(90, Number(r.lightning ?? s.lightning_res ?? 75)));
+  const chaosCap = Math.max(75, Math.min(90, Number(r.chaos ?? 0)));
+
+  const fireEff = Math.min(fireCap, Number(r.fire ?? s.fire_res ?? 75));
+  const coldEff = Math.min(coldCap, Number(r.cold ?? s.cold_res ?? 75));
+  const lightEff = Math.min(lightCap, Number(r.lightning ?? s.lightning_res ?? 75));
+  const chaosEff = Math.min(chaosCap, Number(r.chaos ?? buildProfile?.rawStats?.chaos_res ?? 0));
+
+  const chaosImmune = Boolean(c.chaosImmune || (life <= 1.5 && es > 100));
+  const hasMom = Boolean(c.hasMom && !chaosImmune);
+  const bloodMagic = Boolean(c.bloodMagic);
+  const hasRealMana = Boolean(c.hasRealMana && !bloodMagic && Number(c.manaCost || 0) > 0 && Number(c.speed || 0) > 0 && mana > 0);
+
+  const pool = Math.max(1, life + es + (hasMom ? mana : 0));
+  const worstEle = Math.min(fireEff, coldEff, lightEff);
+  const eleResMult = Math.max(0.05, 1 - worstEle / 100);
+  const chaosResMult = Math.max(0.05, 1 - chaosEff / 100);
+
+  const baseExactPhys = exactPhysMaxHit(pool, armour);
+  const baseExactEle = pool / eleResMult;
+  const baseExactChaos = pool / chaosResMult;
+
+  const pobPhysMh = Number(c.physMaxHit || 0);
+  const pobEleMh = Math.min(
+    Number(c.fireMaxHit || Infinity),
+    Number(c.coldMaxHit || Infinity),
+    Number(c.lightningMaxHit || Infinity)
+  );
+  const pobChaosMh = Number(c.chaosMaxHit || 0);
+
+  const physExtraFactor = pobPhysMh > 0 ? Math.max(0.5, Math.min(4.0, pobPhysMh / baseExactPhys)) : 1.0;
+  const eleExtraFactor = Number.isFinite(pobEleMh) && pobEleMh > 0 ? Math.max(0.5, Math.min(4.0, pobEleMh / baseExactEle)) : 1.0;
+  const chaosExtraFactor = !chaosImmune && pobChaosMh > 0 && pobChaosMh < 1e8 ? Math.max(0.5, Math.min(4.0, pobChaosMh / baseExactChaos)) : 1.0;
+
+  const moveSpeedMod = Number(c.moveSpeedMod || 1.15);
+  const moveMps = Math.max(2.0, POE2_BASE_MOVE_MPS * moveSpeedMod);
+  const lifeRegen = Math.max(0, Number(c.lifeRegen ?? life * 0.02));
+  const esRecharge = Math.max(0, Number(c.esRecharge ?? es * 0.125));
+  const manaRegen = Math.max(0, Number(s.mana_regen ?? 35));
+  const manaCost = hasRealMana ? Number(c.manaCost) : 0;
+  const speed = Math.max(0.25, Number(c.speed ?? 2.0));
+  const blockChance = Math.max(0, Math.min(90, Number(c.blockChance ?? 0)));
+  const spellBlockChance = Math.max(0, Math.min(90, Number(c.spellBlockChance ?? 0)));
+  const evadeChance = c.evadeChance !== null && c.evadeChance !== undefined ? Math.max(0, Math.min(95, Number(c.evadeChance))) : -1;
+  const deflectChance = Math.max(0, Math.min(95, Number(c.deflectChance ?? 0)));
+  const spiritUnreserved = Number(c.spiritUnreserved ?? s.spirit ?? 0);
+
+  let flags = 0;
+  if (chaosImmune) flags |= SIM_FLAGS.CHAOS_IMMUNE;
+  if (hasMom) flags |= SIM_FLAGS.MOM;
+  if (bloodMagic) flags |= SIM_FLAGS.BLOOD_MAGIC;
+  if (hasRealMana) flags |= SIM_FLAGS.REAL_MANA;
+
+  return {
+    flags,
+    hasRealMana,
+    chaosImmune,
+    hasMom,
+    moveSpeedMod,
+    caps: { fire: fireCap, cold: coldCap, lightning: lightCap, chaos: chaosCap },
+    overcaps: {
+      fire: Number(r.fireOvercap || 0),
+      cold: Number(r.coldOvercap || 0),
+      lightning: Number(r.lightningOvercap || 0),
+      chaos: Number(r.chaosOvercap || 0),
+    },
+    factors: { phys: physExtraFactor, ele: eleExtraFactor, chaos: chaosExtraFactor },
+    row: {
+      dps,
+      life,
+      es,
+      mana,
+      armour,
+      evasion,
+      fireRes: fireEff,
+      coldRes: coldEff,
+      lightningRes: lightEff,
+      chaosRes: chaosEff,
+      physMaxHit: baseExactPhys * physExtraFactor,
+      eleMaxHit: baseExactEle * eleExtraFactor,
+      chaosMaxHit: chaosImmune ? 1e9 : baseExactChaos * chaosExtraFactor,
+      evadeChance,
+      blockChance,
+      spellBlockChance,
+      deflectChance,
+      lifeRegen,
+      esRecharge,
+      manaRegen,
+      manaCost,
+      speed,
+      moveMps,
+      spiritUnreserved,
+    },
+  };
+}
+
+function buildCandidateSimRow(baseCtx, evalItem) {
+  const b = baseCtx.row;
+  const d = evalItem.deltas || {};
+  const ex = evalItem._simContext || {};
+
+  const dps = Math.max(1, b.dps * (1 + Number(evalItem.dpsPct || 0) / 100));
+  const life = baseCtx.chaosImmune ? 1 : Math.max(1, b.life + Number(d.life || 0));
+  const es = Math.max(0, b.es + Number(d.es || 0));
+  const mana = Math.max(0, (b.mana + Number(ex.dManaFlat || 0)) * (1 + Number(ex.dManaIncPct || 0) / 100));
+  const armour = Math.max(0, b.armour + Number(d.armour || 0));
+  const evasion = Math.max(0, b.evasion + Number(d.evasion || 0));
+
+  const fireRes = Math.max(-60, Math.min(baseCtx.caps.fire, b.fireRes + baseCtx.overcaps.fire + Number(d.fireRes || 0)));
+  const coldRes = Math.max(-60, Math.min(baseCtx.caps.cold, b.coldRes + baseCtx.overcaps.cold + Number(d.coldRes || 0)));
+  const lightningRes = Math.max(-60, Math.min(baseCtx.caps.lightning, b.lightningRes + baseCtx.overcaps.lightning + Number(d.lightningRes || 0)));
+  const chaosRes = baseCtx.chaosImmune
+    ? 100
+    : Math.max(-60, Math.min(baseCtx.caps.chaos, b.chaosRes + baseCtx.overcaps.chaos + Number(d.chaosRes || 0)));
+
+  const pool = Math.max(1, life + es + (baseCtx.hasMom ? mana : 0));
+  const worstEle = Math.min(fireRes, coldRes, lightningRes);
+  const eleResMult = Math.max(0.05, 1 - worstEle / 100);
+  const chaosResMult = Math.max(0.05, 1 - chaosRes / 100);
+
+  const physMaxHit = exactPhysMaxHit(pool, armour) * baseCtx.factors.phys;
+  const eleMaxHit = (pool / eleResMult) * baseCtx.factors.ele;
+  const chaosMaxHit = baseCtx.chaosImmune ? 1e9 : (pool / chaosResMult) * baseCtx.factors.chaos;
+
+  // Propagate evasion change cleanly when PoB2 gave an explicit evadeChance
+  let evadeChance = b.evadeChance;
+  if (evadeChance >= 0 && Math.abs(evasion - b.evasion) > 1) {
+    // Let WASM recompute exact PoE2 evade delta from tier accuracy if evasion shifted materially
+    evadeChance = -1;
+  }
+
+  const blockChance = Math.max(0, Math.min(90, b.blockChance + Number(ex.dBlockFlat || 0)));
+  const lifeRegen = Math.max(0, (b.lifeRegen + Number(ex.dLifeRegenFlat || 0)) * (1 + Number(ex.dLifeRegenIncPct || 0) / 100));
+  const esRecharge = b.es > 0 ? b.esRecharge * (es / b.es) : es * 0.125;
+  const manaRegen = Math.max(0, b.manaRegen + Number(d.manaRegen || 0));
+
+  // Scale attack/cast speed for mana drain checks (respect weapon APS ratio on attack weapons!)
+  let speedMult = 1 + Number(ex.dSpeedIncPct || 0) / 100;
+  if (Number(ex.weaponApsRatio || 0) > 0) {
+    speedMult *= Number(ex.weaponApsRatio);
+  }
+  const speed = Math.max(0.25, b.speed * Math.max(0.25, speedMult));
+
+  const nextMoveMod = Math.max(0.5, baseCtx.moveSpeedMod + Number(ex.dMoveSpeedPct || 0) / 100);
+  const moveMps = Math.max(2.0, POE2_BASE_MOVE_MPS * nextMoveMod);
+  const spiritUnreserved = b.spiritUnreserved + Number(d.spirit || 0);
+
+  return {
+    dps,
+    life,
+    es,
+    mana,
+    armour,
+    evasion,
+    fireRes,
+    coldRes,
+    lightningRes,
+    chaosRes,
+    physMaxHit,
+    eleMaxHit,
+    chaosMaxHit,
+    evadeChance,
+    blockChance,
+    spellBlockChance: b.spellBlockChance,
+    deflectChance: b.deflectChance,
+    lifeRegen,
+    esRecharge,
+    manaRegen,
+    manaCost: b.manaCost,
+    speed,
+    moveMps,
+    spiritUnreserved,
+  };
+}
+
+function round1(n) {
+  return Number(Number(n || 0).toFixed(1));
+}
+
+function formatSimSnapshot(m) {
+  return {
+    mapSurvivalPct: round1((m.mapSurvivalRate || 0) * 100),
+    mapClearPct: round1((m.mapClearRate || 0) * 100),
+    mapsPerHour: round1(m.mapsPerHour || 0),
+    bossKillPct: round1((m.bossKillRate || 0) * 100),
+    bossDeathlessPct: round1((m.bossDeathlessRate || 0) * 100),
+    bossOneShotPct: round1((m.bossOneShotRate || 0) * 100),
+    bossTtkSec: round1(m.bossTtk || 0),
+    manaUptimePct: round1((m.manaUptime ?? 1) * 100),
+    simFitness: round1(m.simFitness || 0),
+  };
+}
+
+/**
+ * Run a single paired Common-Random-Numbers combat simulation batch (`baseline` + all candidates)
+ * using `poe2_wasm_sim_combat_batch` and attach `res.combatSim` to each evaluated listing.
+ */
+export function attachCombatSimBatch(accel, buildProfile, evalItems, options = {}) {
+  const items = (Array.isArray(evalItems) ? evalItems : []).filter((it) => it && it.ok);
+  const tier = resolveCombatTier(buildProfile, options.combatSimTier || "auto");
+  if (!accel?.hasCombatSim || !tier || !items.length) {
+    for (const it of items) delete it._simContext;
+    return { ran: false, elapsedMs: 0, tier };
+  }
+
+  const modeCfg = SCORE_MODES[options.mode || "balanced"] || SCORE_MODES.balanced;
+  const baseCtx = buildCombatSimBaseline(buildProfile);
+  const simRows = [baseCtx.row];
+  for (const it of items) {
+    simRows.push(buildCandidateSimRow(baseCtx, it));
+  }
+
+  const { results, elapsedMs } = accel.simCombatBatch(simRows, {
+    bossTrials: Number(options.bossTrials ?? 12),
+    mapTrials: Number(options.mapTrials ?? 16),
+    tierPreset: tier.preset,
+    playstyle: modeCfg.playstyle,
+    flags: baseCtx.flags,
+    seed: Number(options.seed ?? 2026),
+  });
+
+  const baseSnap = formatSimSnapshot(results[0]);
+  const perItemMs = Number((elapsedMs / Math.max(1, items.length)).toFixed(2));
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const candSnap = formatSimSnapshot(results[i + 1]);
+    const dSurv = round1(candSnap.mapSurvivalPct - baseSnap.mapSurvivalPct);
+    const dMph = round1(candSnap.mapsPerHour - baseSnap.mapsPerHour);
+    const dTtk = round1(candSnap.bossTtkSec - baseSnap.bossTtkSec);
+    const dKill = round1(candSnap.bossKillPct - baseSnap.bossKillPct);
+    const dOneShot = round1(candSnap.bossOneShotPct - baseSnap.bossOneShotPct);
+    const dMana = baseCtx.hasRealMana ? round1(candSnap.manaUptimePct - baseSnap.manaUptimePct) : 0;
+    const dFit = round1(candSnap.simFitness - baseSnap.simFitness);
+
+    // Only treat Boss TTK as meaningful when at least one side actually kills the boss
+    const bossTtkValid = baseSnap.bossKillPct > 5 || candSnap.bossKillPct > 5;
+
+    const simWarnings = [];
+    if (baseCtx.hasRealMana && (dMana <= -6 || (candSnap.manaUptimePct < 82 && dMana <= -2))) {
+      simWarnings.push({
+        severity: candSnap.manaUptimePct < 75 || dMana <= -12 ? "high" : "medium",
+        code: "sim_oom",
+        label: `OOM (${dMana > 0 ? "+" : ""}${dMana.toFixed(0)}% mana)`,
+        detail: `Simulated mana uptime drops from ${baseSnap.manaUptimePct.toFixed(0)}% to ${candSnap.manaUptimePct.toFixed(0)}% under sustained casting/attacking.`,
+      });
+    }
+    if (dSurv <= -5 || dOneShot >= 8) {
+      const severe = dSurv <= -10 || dOneShot >= 15;
+      simWarnings.push({
+        severity: severe ? "high" : "medium",
+        code: dSurv <= -5 ? "sim_survival" : "sim_oneshot",
+        label: dSurv <= -5
+          ? `${tier.label} Surv ${dSurv.toFixed(0)}%`
+          : `1-Shot +${dOneShot.toFixed(0)}%`,
+        detail: dSurv <= -5
+          ? `Simulated ${tier.fullLabel} deathless survival drops from ${baseSnap.mapSurvivalPct.toFixed(0)}% to ${candSnap.mapSurvivalPct.toFixed(0)}%.`
+          : `Simulated boss one-shot risk rises from ${baseSnap.bossOneShotPct.toFixed(0)}% to ${candSnap.bossOneShotPct.toFixed(0)}%.`,
+      });
+    }
+
+    it.combatSim = {
+      tierKey: tier.key,
+      tierLabel: tier.label,
+      tierFullLabel: tier.fullLabel,
+      hasRealMana: baseCtx.hasRealMana,
+      bossTtkValid,
+      baseline: baseSnap,
+      candidate: candSnap,
+      deltas: {
+        mapSurvivalPct: dSurv,
+        mapsPerHour: dMph,
+        bossTtkSec: dTtk,
+        bossKillPct: dKill,
+        bossOneShotPct: dOneShot,
+        manaUptimePct: dMana,
+        simFitness: dFit,
+      },
+      simWarnings,
+      elapsedMs: perItemMs,
+    };
+
+    delete it._simContext;
+  }
+
+  return { ran: true, elapsedMs, tier };
+}
 
 function decodeBase64Utf8(b64) {
   try {
@@ -722,7 +1111,16 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
       )
     : null;
 
-  return {
+  const isSpell = Number(baseStats.is_spell ?? (isAttack ? 0 : 1)) !== 0;
+  const candExtra = extractItemCombatExtras(candParsed, isAttack, isSpell);
+  const oldExtra = extractItemCombatExtras(bestResult.oldParsed, isAttack, isSpell);
+  const oldAps = Number(bestResult.oldParsed?.weapon_data?.attack_rate || 0);
+  const candAps = Number(candParsed?.weapon_data?.attack_rate || 0);
+  const weaponApsRatio = bestResult.weaponPreview?.active && oldAps > 0 && candAps > 0
+    ? candAps / oldAps
+    : 0;
+
+  const resultObj = {
     ok: true,
     id: listing.id || "",
     itemText: rawText,
@@ -749,14 +1147,40 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
       coldRes: Math.round(Number(bestResult.evalRes.d_cold_res || 0)),
       lightningRes: Math.round(Number(bestResult.evalRes.d_lightning_res || 0)),
       chaosRes: Math.round(Number(bestResult.evalRes.d_chaos_res || 0)),
+      moveSpeed: Math.round(candExtra.moveSpeedPct - oldExtra.moveSpeedPct),
     },
     weaponPreview: bestResult.weaponPreview,
     buildBreakers: bestResult.buildBreakers,
     craftPotential,
     guideMatch,
+    combatSim: null,
     needsExactPob,
     exactReasons,
     unrecognizedLines: meaningfulUnrec,
     elapsedMs: bestResult.evalRes.elapsedMs,
+    _simContext: {
+      dMoveSpeedPct: candExtra.moveSpeedPct - oldExtra.moveSpeedPct,
+      dSpeedIncPct: candExtra.speedIncPct - oldExtra.speedIncPct,
+      dManaFlat: candExtra.manaFlat - oldExtra.manaFlat,
+      dManaIncPct: candExtra.manaIncPct - oldExtra.manaIncPct,
+      dLifeRegenFlat: candExtra.lifeRegenFlat - oldExtra.lifeRegenFlat,
+      dLifeRegenIncPct: candExtra.lifeRegenIncPct - oldExtra.lifeRegenIncPct,
+      dBlockFlat: candExtra.blockFlat - oldExtra.blockFlat,
+      weaponApsRatio,
+    },
   };
+
+  if (options.includeCombatSim) {
+    attachCombatSimBatch(accel, buildProfile, [resultObj], {
+      mode,
+      combatSimTier: options.combatSimTier || "auto",
+      bossTrials: options.bossTrials,
+      mapTrials: options.mapTrials,
+      seed: options.seed,
+    });
+  } else if (!options.deferCombatSim) {
+    delete resultObj._simContext;
+  }
+
+  return resultObj;
 }

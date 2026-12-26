@@ -127,9 +127,14 @@ $("btnQuickEval")?.addEventListener("click", async () => {
     if (!resp?.ok || !r?.ok) throw new Error(resp?.error || r?.error || "Evaluation failed");
 
     const cls = r.compositePct >= 0.5 ? "pos" : (r.compositePct <= -0.5 ? "neg" : "muted");
-    const breakers = (r.buildBreakers || [])
+    const allWarnings = [...(r.buildBreakers || []), ...(r.combatSim?.simWarnings || [])];
+    const breakers = allWarnings
       .map((w) => `<div class="neg">⚠ ${esc(w.label)} — ${esc(w.detail)}</div>`)
       .join("");
+    const sim = r.combatSim;
+    const simLine = sim
+      ? `<div class="muted" style="margin-top:4px">⚔ ${esc(sim.tierLabel)} Sim: Surv ${sim.baseline.mapSurvivalPct.toFixed(0)}%→${sim.candidate.mapSurvivalPct.toFixed(0)}% · ${sim.baseline.mapsPerHour.toFixed(1)}→${sim.candidate.mapsPerHour.toFixed(1)} m/h${sim.bossTtkValid ? ` · TTK ${sim.baseline.bossTtkSec.toFixed(1)}→${sim.candidate.bossTtkSec.toFixed(1)}s` : ""}${sim.hasRealMana ? ` · Mana ${sim.baseline.manaUptimePct.toFixed(0)}%→${sim.candidate.manaUptimePct.toFixed(0)}%` : ""}</div>`
+      : "";
     const craft = r.craftPotential
       ? `<div class="warn">✨ With ${esc(r.craftPotential.notes.join(" + "))}: <strong>${fmtSignedPct(r.craftPotential.compositePct)}</strong></div>`
       : "";
@@ -145,6 +150,7 @@ $("btnQuickEval")?.addEventListener("click", async () => {
         <span class="chip">EHP ${fmtSignedPct(r.ehpPct)}</span>
         <span class="chip muted">${r.elapsedMs} ms</span>
       </div>
+      ${simLine}
       ${craft}
       ${breakers}
       ${exact}

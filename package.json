@@ -1,6 +1,6 @@
 {
   "name": "poeengine-trade",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Open-source Chrome extension for Path of Exile 2 Trade powered by PoE Engine's local Rust WASM evaluator (poe2_accel.wasm).",

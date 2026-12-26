@@ -193,6 +193,7 @@ export async function buildProfileFromPob(rawPobOrXml, meta = {}) {
     rawStats: ctx.rawStats,
     attributes: ctx.attributes,
     resistances: ctx.resistances,
+    combat: ctx.combat,
     equippedSlots: ctx.equippedSlots,
   };
 }

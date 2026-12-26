@@ -332,6 +332,61 @@ export function extractPobBuildContext(xmlText, fallbackMeta = null) {
     chaosOvercap: pickNumber(0, pstats.ChaosResistOverCap),
   };
 
+  // Extract optional high-fidelity combat stats from PoB2 <PlayerStat> for local poe2_sim
+  const rawMoveMod = pickNumber(null, pstats.EffectiveMovementSpeedMod, pstats.MovementSpeedMod);
+  const moveSpeedMod = rawMoveMod !== null
+    ? (rawMoveMod > 5 ? rawMoveMod / 100 : rawMoveMod)
+    : null;
+  const manaMax = pickNumber(null, pstats.Mana, pstats.ManaUnreserved, meta.mana);
+  const manaCost = pickNumber(null, pstats.ManaCost, pstats.ManaCostPerSecond && pstats.Speed > 0 ? pstats.ManaCostPerSecond / pstats.Speed : null);
+  const skillSpeed = pickNumber(null, pstats.Speed, pstats.CastSpeed, pstats.AttackRate);
+  const manaRegenVal = pickNumber(null, pstats.ManaRegenRecovery, pstats.ManaRegen, meta.manaRegen);
+  const lifeVal = rawStats.life;
+  const esVal = rawStats.energy_shield;
+  const chaosImmune = Boolean(
+    (lifeVal !== null && lifeVal <= 1.5 && (esVal || 0) > 100) ||
+    (toFiniteNumber(pstats.ChaosMaximumHitTaken) !== null && Number(pstats.ChaosMaximumHitTaken) >= 1e8) ||
+    /Chaos Inoculation/i.test(xml)
+  );
+  const hasMom = Boolean(
+    (toFiniteNumber(pstats.MindOverMatter) || 0) > 0 ||
+    /Mind Over Matter/i.test(xml)
+  );
+  const bloodMagic = Boolean(
+    (toFiniteNumber(pstats.BloodMagic) || 0) > 0 ||
+    /Blood Magic/i.test(xml)
+  );
+  const hasRealMana = Boolean(
+    !bloodMagic &&
+    manaMax !== null && manaMax > 0 &&
+    manaCost !== null && manaCost > 0 &&
+    skillSpeed !== null && skillSpeed > 0 &&
+    manaRegenVal !== null
+  );
+
+  const combat = {
+    mana: manaMax,
+    manaCost,
+    speed: skillSpeed,
+    moveSpeedMod,
+    lifeRegen: pickNumber(null, pstats.LifeRegenRecovery, pstats.LifeRegen),
+    esRecharge: pickNumber(null, pstats.EnergyShieldRecharge, pstats.EnergyShieldRechargeRate),
+    blockChance: pickNumber(null, pstats.EffectiveBlockChance, pstats.BlockChance),
+    spellBlockChance: pickNumber(null, pstats.EffectiveSpellBlockChance, pstats.SpellBlockChance),
+    evadeChance: pickNumber(null, pstats.EvadeChance, pstats.MeleeEvadeChance),
+    deflectChance: pickNumber(null, pstats.DeflectChance),
+    physMaxHit: pickNumber(null, pstats.PhysicalMaximumHitTaken),
+    fireMaxHit: pickNumber(null, pstats.FireMaximumHitTaken),
+    coldMaxHit: pickNumber(null, pstats.ColdMaximumHitTaken),
+    lightningMaxHit: pickNumber(null, pstats.LightningMaximumHitTaken),
+    chaosMaxHit: pickNumber(null, pstats.ChaosMaximumHitTaken),
+    spiritUnreserved: pickNumber(null, pstats.SpiritUnreserved, pstats.Spirit, meta.spirit),
+    chaosImmune,
+    hasMom,
+    bloodMagic,
+    hasRealMana,
+  };
+
   // Parse <Item id="...">...</Item>
   const itemsById = new Map();
   const itemRe = /<Item\b([^>]*)>([\s\S]*?)<\/Item>/gi;
@@ -421,6 +476,7 @@ export function extractPobBuildContext(xmlText, fallbackMeta = null) {
     rawStats,
     attributes,
     resistances,
+    combat,
     equippedSlots,
   };
 }
@@ -598,6 +654,16 @@ function serializeUpgradeRequest(reqObj) {
   return JSON.stringify(ordered);
 }
 
+export const SIM_FLAGS = Object.freeze({
+  CHAOS_IMMUNE: 1 << 0,
+  MOM: 1 << 1,
+  BLOOD_MAGIC: 1 << 2,
+  REAL_MANA: 1 << 3,
+});
+
+const SIM_COMBAT_ITEM_F64S = 24;
+const SIM_COMBAT_OUT_F64S = 11;
+
 /**
  * Instantiate `poe2_accel.wasm` from bytes (`Uint8Array` / `ArrayBuffer` / `WebAssembly.Module`).
  */
@@ -626,6 +692,7 @@ export async function instantiateWasmAccel(bytes) {
 
   const version = Number(ex.poe2_wasm_version());
   const templateCount = Number(ex.poe2_wasm_template_count());
+  const hasCombatSim = typeof ex.poe2_wasm_sim_combat_batch === "function";
 
   function invokeUtf8Json(wasmFn, fnName, inputText, initialOutCap = 16384) {
     const inBytes = textEncoder.encode(inputText);
@@ -705,11 +772,114 @@ export async function instantiateWasmAccel(bytes) {
     return { ...evaluated, elapsedMs };
   }
 
+  function simCombatBatch(items, options = {}) {
+    if (!hasCombatSim) {
+      throw new Error("Bundled poe2_accel.wasm does not export poe2_wasm_sim_combat_batch.");
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return { results: [], elapsedMs: 0 };
+    }
+    const nItems = Math.min(512, items.length);
+    const bossTrials = Math.max(0, Math.min(128, Math.round(Number(options.bossTrials ?? 12))));
+    const mapTrials = Math.max(0, Math.min(128, Math.round(Number(options.mapTrials ?? 16))));
+    const tierPreset = Math.max(0, Math.min(3, Math.round(Number(options.tierPreset ?? 0))));
+    const playstyle = Math.max(0, Math.min(2, Math.round(Number(options.playstyle ?? 1))));
+    const flags = (Number(options.flags ?? 0) >>> 0);
+    const seed = BigInt(Math.trunc(Number(options.seed ?? 2026)));
+
+    const reqLen = 32 + nItems * SIM_COMBAT_ITEM_F64S * 8;
+    const reqBuf = new ArrayBuffer(reqLen);
+    const dv = new DataView(reqBuf);
+    dv.setUint32(0, nItems, true);
+    dv.setUint32(4, bossTrials, true);
+    dv.setUint32(8, mapTrials, true);
+    dv.setUint32(12, tierPreset, true);
+    dv.setUint32(16, playstyle, true);
+    dv.setUint32(20, flags, true);
+    dv.setBigInt64(24, seed, true);
+
+    for (let i = 0; i < nItems; i++) {
+      const it = items[i] || {};
+      const baseOff = 32 + i * SIM_COMBAT_ITEM_F64S * 8;
+      const row = [
+        Number(it.dps ?? 50000),
+        Number(it.life ?? 2500),
+        Number(it.es ?? 0),
+        Number(it.mana ?? 500),
+        Number(it.armour ?? 0),
+        Number(it.evasion ?? 0),
+        Number(it.fireRes ?? 75),
+        Number(it.coldRes ?? 75),
+        Number(it.lightningRes ?? 75),
+        Number(it.chaosRes ?? 0),
+        Number(it.physMaxHit ?? 0),
+        Number(it.eleMaxHit ?? 0),
+        Number(it.chaosMaxHit ?? 0),
+        Number(it.evadeChance ?? -1),
+        Number(it.blockChance ?? 0),
+        Number(it.spellBlockChance ?? 0),
+        Number(it.deflectChance ?? 0),
+        Number(it.lifeRegen ?? 0),
+        Number(it.esRecharge ?? 0),
+        Number(it.manaRegen ?? 0),
+        Number(it.manaCost ?? 0),
+        Number(it.speed ?? 2.0),
+        Number(it.moveMps ?? 4.5),
+        Number(it.spiritUnreserved ?? 0),
+      ];
+      for (let k = 0; k < SIM_COMBAT_ITEM_F64S; k++) {
+        const val = Number.isFinite(row[k]) ? row[k] : 0;
+        dv.setFloat64(baseOff + k * 8, val, true);
+      }
+    }
+
+    const outCap = nItems * SIM_COMBAT_OUT_F64S * 8;
+    const inPtr = ex.wasm_alloc(reqLen) >>> 0;
+    if (inPtr === 0) throw new Error(`poe2_wasm_sim_combat_batch: wasm_alloc failed (${reqLen})`);
+    new Uint8Array(ex.memory.buffer, inPtr, reqLen).set(new Uint8Array(reqBuf));
+
+    let outPtr = 0;
+    const t0 = nowMs();
+    try {
+      outPtr = ex.wasm_alloc(outCap) >>> 0;
+      if (outPtr === 0) throw new Error(`poe2_wasm_sim_combat_batch: wasm_alloc failed (${outCap})`);
+      const rc = ex.poe2_wasm_sim_combat_batch(inPtr, reqLen, outPtr, outCap) | 0;
+      if (rc < outCap) {
+        throw new Error(`poe2_wasm_sim_combat_batch failed with code ${rc}`);
+      }
+      const outDv = new DataView(ex.memory.buffer, outPtr, outCap);
+      const results = new Array(nItems);
+      for (let i = 0; i < nItems; i++) {
+        const off = i * SIM_COMBAT_OUT_F64S * 8;
+        results[i] = {
+          bossKillRate: outDv.getFloat64(off + 0, true),
+          bossDeathlessRate: outDv.getFloat64(off + 8, true),
+          bossOneShotRate: outDv.getFloat64(off + 16, true),
+          bossTtk: outDv.getFloat64(off + 24, true),
+          bossRealizedDps: outDv.getFloat64(off + 32, true),
+          mapSurvivalRate: outDv.getFloat64(off + 40, true),
+          mapClearRate: outDv.getFloat64(off + 48, true),
+          mapDeathRate: outDv.getFloat64(off + 56, true),
+          mapsPerHour: outDv.getFloat64(off + 64, true),
+          manaUptime: outDv.getFloat64(off + 72, true),
+          simFitness: outDv.getFloat64(off + 80, true),
+        };
+      }
+      const elapsedMs = Number((nowMs() - t0).toFixed(2));
+      return { results, elapsedMs };
+    } finally {
+      if (outPtr !== 0) ex.wasm_free(outPtr, outCap);
+      ex.wasm_free(inPtr, reqLen);
+    }
+  }
+
   return {
     version,
     templateCount,
+    hasCombatSim,
     parseItem,
     evaluateUpgrade,
+    simCombatBatch,
     exports: ex,
   };
 }

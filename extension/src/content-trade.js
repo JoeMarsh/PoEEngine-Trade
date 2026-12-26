@@ -23,6 +23,7 @@
     activeGuide: null,
     settings: {
       mode: "balanced",
+      combatSimTier: "auto",
       exPerDivine: 150,
       chaosPerDivine: 45,
       league: "Conquerors of Wraeclast",
@@ -246,6 +247,7 @@
         type: "EVAL_ITEMS_BATCH",
         listings,
         mode: state.settings.mode,
+        combatSimTier: state.settings.combatSimTier || "auto",
         exPerDivine: state.settings.exPerDivine,
         chaosPerDivine: state.settings.chaosPerDivine,
         forcedSlot,
@@ -257,7 +259,7 @@
           const row = rowById.get(id);
           if (row) renderRowBadge(row, res);
         }
-        updateDrawerSummary(resp.totalMs);
+        updateDrawerSummary(resp.totalMs, resp.simMs, resp.simTier);
         if (currentSort !== "none") {
           applyRowSort(currentSort);
         }
@@ -296,10 +298,121 @@
     const minPct = Number(state.settings.liveAlertMinPct || 5);
     const maxDiv = dealMaxDivines();
     const hasHighBreaker = (res.buildBreakers || []).some((w) => w.severity === "high");
-    if (hasHighBreaker) return false;
+    const hasHighSimTrap = (res.combatSim?.simWarnings || []).some((w) => w.severity === "high");
+    if (hasHighBreaker || hasHighSimTrap) return false;
     if (res.compositePct < minPct) return false;
     if (maxDiv > 0 && res.price?.divineValue > 0 && res.price.divineValue > maxDiv) return false;
     return true;
+  }
+
+  function fmtSignedNum(val, digits = 1) {
+    const n = Number(val || 0);
+    const sign = n > 0 ? "+" : "";
+    return `${sign}${n.toFixed(digits)}`;
+  }
+
+  function buildCombatSimPill(res, mode) {
+    const sim = res?.combatSim;
+    if (!sim || !sim.deltas) return "";
+    const d = sim.deltas;
+    const b = sim.baseline;
+    const c = sim.candidate;
+    const parts = [];
+
+    if (mode === "dps" && sim.bossTtkValid && (Math.abs(d.bossTtkSec) >= 0.3 || Math.abs(d.bossKillPct) >= 1)) {
+      if (Math.abs(d.bossTtkSec) >= 0.3) {
+        parts.push(`TTK ${fmtSignedNum(d.bossTtkSec, 1)}s`);
+      }
+      if (Math.abs(d.bossKillPct) >= 1) {
+        parts.push(`Kill ${fmtSignedNum(d.bossKillPct, 0)}%`);
+      }
+    } else {
+      if (Math.abs(d.mapSurvivalPct) >= 0.5) {
+        parts.push(`${sim.tierLabel} ${fmtSignedNum(d.mapSurvivalPct, 1)}%`);
+      }
+      if (Math.abs(d.mapsPerHour) >= 0.2) {
+        parts.push(`${fmtSignedNum(d.mapsPerHour, 1)} m/h`);
+      }
+      if (!parts.length && sim.bossTtkValid && Math.abs(d.bossTtkSec) >= 0.4) {
+        parts.push(`TTK ${fmtSignedNum(d.bossTtkSec, 1)}s`);
+      }
+    }
+
+    const label = parts.length ? `⚔ ${parts.join(" · ")}` : `⚔ ${sim.tierLabel} ~0`;
+    const hasWarn = (sim.simWarnings || []).length > 0;
+    const tone = hasWarn || d.simFitness <= -1.5
+      ? "pe-pill-sim-down"
+      : (d.simFitness >= 1.5 || d.mapSurvivalPct >= 2 || d.mapsPerHour >= 0.6 ? "pe-pill-sim-up" : "pe-pill-sim");
+
+    const tipParts = [
+      `${sim.tierFullLabel} sim (local paired):`,
+      `Survival ${b.mapSurvivalPct.toFixed(0)}% → ${c.mapSurvivalPct.toFixed(0)}%`,
+      `Maps/hr ${b.mapsPerHour.toFixed(1)} → ${c.mapsPerHour.toFixed(1)}`,
+    ];
+    if (sim.bossTtkValid) {
+      tipParts.push(`Boss TTK ${b.bossTtkSec.toFixed(1)}s → ${c.bossTtkSec.toFixed(1)}s`);
+    }
+    if (sim.hasRealMana) {
+      tipParts.push(`Mana ${b.manaUptimePct.toFixed(0)}% → ${c.manaUptimePct.toFixed(0)}%`);
+    } else {
+      tipParts.push(`1-Shot ${b.bossOneShotPct.toFixed(0)}% → ${c.bossOneShotPct.toFixed(0)}%`);
+    }
+
+    return `<span class="pe-pill ${tone}" title="${esc(tipParts.join(" · "))}">${esc(label)}</span>`;
+  }
+
+  function buildCombatSimDetailHtml(sim) {
+    if (!sim || !sim.deltas) return "";
+    const b = sim.baseline;
+    const c = sim.candidate;
+    const d = sim.deltas;
+
+    const survTone = d.mapSurvivalPct >= 0.5 ? "pe-pos" : (d.mapSurvivalPct <= -0.5 ? "pe-neg" : "pe-neu");
+    const mphTone = d.mapsPerHour >= 0.2 ? "pe-pos" : (d.mapsPerHour <= -0.2 ? "pe-neg" : "pe-neu");
+    const ttkTone = d.bossTtkSec <= -0.3 ? "pe-pos" : (d.bossTtkSec >= 0.3 ? "pe-neg" : "pe-neu");
+    const osTone = d.bossOneShotPct <= -1 ? "pe-pos" : (d.bossOneShotPct >= 1 ? "pe-neg" : "pe-neu");
+    const manaTone = d.manaUptimePct >= 1 ? "pe-pos" : (d.manaUptimePct <= -1 ? "pe-neg" : "pe-neu");
+
+    const bossTile = sim.bossTtkValid
+      ? `<div class="pe-sim-metric">
+          <span class="pe-sim-k">Boss TTK <small>(est.)</small></span>
+          <span class="pe-sim-v">${b.bossTtkSec.toFixed(1)}s → ${c.bossTtkSec.toFixed(1)}s <strong class="${ttkTone}">(${fmtSignedNum(d.bossTtkSec, 1)}s)</strong></span>
+        </div>`
+      : `<div class="pe-sim-metric">
+          <span class="pe-sim-k">Boss Kill <small>(est.)</small></span>
+          <span class="pe-sim-v">${b.bossKillPct.toFixed(0)}% → ${c.bossKillPct.toFixed(0)}% <strong class="pe-neu">(${fmtSignedNum(d.bossKillPct, 0)}%)</strong></span>
+        </div>`;
+
+    const fourthTile = sim.hasRealMana
+      ? `<div class="pe-sim-metric">
+          <span class="pe-sim-k">Mana Uptime</span>
+          <span class="pe-sim-v">${b.manaUptimePct.toFixed(0)}% → ${c.manaUptimePct.toFixed(0)}% <strong class="${manaTone}">(${fmtSignedNum(d.manaUptimePct, 0)}%)</strong></span>
+        </div>`
+      : `<div class="pe-sim-metric">
+          <span class="pe-sim-k">1-Shot Risk</span>
+          <span class="pe-sim-v">${b.bossOneShotPct.toFixed(0)}% → ${c.bossOneShotPct.toFixed(0)}% <strong class="${osTone}">(${fmtSignedNum(d.bossOneShotPct, 0)}%)</strong></span>
+        </div>`;
+
+    return `
+      <div class="pe-sim-box">
+        <div class="pe-sim-head">
+          <span>⚔ Local Combat Sim · <strong>${esc(sim.tierFullLabel)}</strong></span>
+          <span class="pe-detail-ms">${sim.elapsedMs != null ? `${sim.elapsedMs} ms` : ""}</span>
+        </div>
+        <div class="pe-sim-grid">
+          <div class="pe-sim-metric">
+            <span class="pe-sim-k">${esc(sim.tierLabel)} Survival</span>
+            <span class="pe-sim-v">${b.mapSurvivalPct.toFixed(0)}% → ${c.mapSurvivalPct.toFixed(0)}% <strong class="${survTone}">(${fmtSignedNum(d.mapSurvivalPct, 1)}%)</strong></span>
+          </div>
+          <div class="pe-sim-metric">
+            <span class="pe-sim-k">Maps / hr</span>
+            <span class="pe-sim-v">${b.mapsPerHour.toFixed(1)} → ${c.mapsPerHour.toFixed(1)} <strong class="${mphTone}">(${fmtSignedNum(d.mapsPerHour, 1)})</strong></span>
+          </div>
+          ${bossTile}
+          ${fourthTile}
+        </div>
+      </div>
+    `;
   }
 
   function buildVerifyUrl(itemText) {
@@ -362,10 +475,14 @@
           ? `<span class="pe-pill pe-pill-open">${esc(res.craftPotential.notes.join(" · "))}</span>`
           : "");
 
-    const breakersHtml = (res.buildBreakers || [])
+    const allWarnings = [...(res.buildBreakers || []), ...(res.combatSim?.simWarnings || [])];
+    const breakersHtml = allWarnings
       .slice(0, 3)
       .map((w) => `<span class="pe-pill pe-pill-warn" title="${esc(w.detail)}">⚠ ${esc(w.label)}</span>`)
       .join("");
+
+    const simChip = buildCombatSimPill(res, state.settings.mode);
+    const simDetailHtml = buildCombatSimDetailHtml(res.combatSim);
 
     const exactChip = res.needsExactPob
       ? `<span class="pe-pill pe-pill-exact" title="${esc((res.exactReasons || []).join("; "))}">⚡ Fast est.</span>`
@@ -378,6 +495,7 @@
     if (d.armour) statDiffItems.push(["Armour", fmtSignedInt(d.armour), d.armour > 0]);
     if (d.evasion) statDiffItems.push(["Evasion", fmtSignedInt(d.evasion), d.evasion > 0]);
     if (d.spirit) statDiffItems.push(["Spirit", fmtSignedInt(d.spirit), d.spirit > 0]);
+    if (d.moveSpeed) statDiffItems.push(["Move Speed", `${fmtSignedInt(d.moveSpeed)}%`, d.moveSpeed > 0]);
     if (d.fireRes) statDiffItems.push(["Fire Res", `${fmtSignedInt(d.fireRes)}%`, d.fireRes > 0]);
     if (d.coldRes) statDiffItems.push(["Cold Res", `${fmtSignedInt(d.coldRes)}%`, d.coldRes > 0]);
     if (d.lightningRes) statDiffItems.push(["Light Res", `${fmtSignedInt(d.lightningRes)}%`, d.lightningRes > 0]);
@@ -391,9 +509,10 @@
         </div>
         ${res.weaponPreview?.active ? `<div class="pe-detail-line">Weapon local DPS: <strong>${Math.round(res.weaponPreview.oldDps)} → ${Math.round(res.weaponPreview.candDps)}</strong> (${fmtSignedPct(res.weaponPreview.ratioPct)})</div>` : ""}
         ${statDiffItems.length ? `<div class="pe-diff-grid">${statDiffItems.map(([k, v, pos]) => `<span class="pe-diff-item"><span>${esc(k)}</span><strong class="${pos ? "pe-pos" : "pe-neg"}">${esc(v)}</strong></span>`).join("")}</div>` : ""}
+        ${simDetailHtml}
         ${res.guideMatch ? `<div class="pe-detail-line pe-guide-line">${esc(res.guideMatch.label)} — ${esc(res.guideMatch.detail)}</div>` : ""}
         ${res.craftPotential ? `<div class="pe-detail-line pe-craft-line">✨ Craft potential: <strong>${fmtSignedPct(res.craftPotential.compositePct)}</strong> (${esc(res.craftPotential.notes.join(" + "))})</div>` : ""}
-        ${(res.buildBreakers || []).length ? `<ul class="pe-breaker-list">${res.buildBreakers.map((w) => `<li>⚠ ${esc(w.detail)}</li>`).join("")}</ul>` : ""}
+        ${allWarnings.length ? `<ul class="pe-breaker-list">${allWarnings.map((w) => `<li>⚠ ${esc(w.detail)}</li>`).join("")}</ul>` : ""}
         ${res.needsExactPob ? `<div class="pe-detail-line pe-exact-line">⚡ ${esc((res.exactReasons || []).join(" · "))}</div>` : ""}
         ${(res.unrecognizedLines || []).length ? `<div class="pe-detail-line pe-unrec-line">Unparsed: ${res.unrecognizedLines.slice(0, 5).map((u) => `<code>${esc(u)}</code>`).join(" · ")}</div>` : ""}
         <div class="pe-detail-actions">
@@ -413,6 +532,7 @@
           DPS <strong class="${dpsTone}">${fmtSignedPct(res.dpsPct)}</strong>
           · EHP <strong class="${ehpTone}">${fmtSignedPct(res.ehpPct)}</strong>
         </span>
+        ${simChip}
         ${slotTag}
         ${valChip}
         ${craftChip}
@@ -460,6 +580,7 @@
       const cantEquip = (r.buildBreakers || []).some((w) => w.code === "req_level" || w.code?.startsWith("req_"));
       const equipOffset = cantEquip ? -10000 : 0;
       if (sortMode === "upgrade") return r.compositePct + equipOffset;
+      if (sortMode === "sim") return (r.combatSim?.deltas?.simFitness ?? r.compositePct) + equipOffset;
       if (sortMode === "value") return (r.valuePerDivine ?? -99999) + equipOffset;
       if (sortMode === "dps") return r.dpsPct + equipOffset;
       if (sortMode === "ehp") return r.ehpPct + equipOffset;
@@ -485,13 +606,14 @@
     renderDrawer(root);
   }
 
-  function updateDrawerSummary(lastMs) {
+  function updateDrawerSummary(lastMs, simMs, simTier) {
     const el = document.getElementById("pe-scored-summary");
     if (!el) return;
     const scored = Array.from(evalCache.values()).filter((r) => r?.ok);
     const upgrades = scored.filter((r) => r.compositePct > 0.5).length;
     const deals = scored.filter(isDealGem).length;
-    el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}${lastMs ? ` (${lastMs} ms)` : ""}`;
+    const simNote = simTier && simMs != null ? ` · ⚔ ${simTier} ${simMs} ms` : "";
+    el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}${lastMs ? ` (${lastMs} ms${simNote})` : ""}`;
   }
 
   function renderDrawer(root) {
@@ -613,6 +735,7 @@
           <select id="peSortSelect" class="pe-select">
             <option value="none" ${currentSort === "none" ? "selected" : ""}>Trade Default</option>
             <option value="upgrade" ${currentSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
+            <option value="sim" ${currentSort === "sim" ? "selected" : ""}>Best Combat Sim</option>
             <option value="value" ${currentSort === "value" ? "selected" : ""}>Best % / Value</option>
             <option value="dps" ${currentSort === "dps" ? "selected" : ""}>Best DPS %</option>
             <option value="ehp" ${currentSort === "ehp" ? "selected" : ""}>Best EHP %</option>
@@ -626,7 +749,18 @@
             <option value="hc" ${state.settings.mode === "hc" ? "selected" : ""}>HC Survival</option>
           </select>
         </label>
-        <label class="pe-field pe-field-full">
+        <label class="pe-field">
+          <span>Combat Sim</span>
+          <select id="peSimTierSelect" class="pe-select" title="Local Rust poe2_sim encounter tier">
+            <option value="auto" ${(state.settings.combatSimTier || "auto") === "auto" ? "selected" : ""}>Auto (by Lv)</option>
+            <option value="t15" ${state.settings.combatSimTier === "t15" ? "selected" : ""}>T15 Juiced</option>
+            <option value="early" ${state.settings.combatSimTier === "early" ? "selected" : ""}>Early Maps</option>
+            <option value="campaign" ${state.settings.combatSimTier === "campaign" ? "selected" : ""}>Campaign</option>
+            <option value="uber" ${state.settings.combatSimTier === "uber" ? "selected" : ""}>Pinnacle Uber</option>
+            <option value="off" ${state.settings.combatSimTier === "off" ? "selected" : ""}>Off</option>
+          </select>
+        </label>
+        <label class="pe-field">
           <span>Slot Compare</span>
           <select id="peSlotOverride" class="pe-select">${slotOptions}</select>
         </label>
@@ -721,6 +855,10 @@
 
     root.querySelector("#peModeSelect")?.addEventListener("change", async (e) => {
       await updateSettings({ mode: e.target.value }, true);
+    });
+
+    root.querySelector("#peSimTierSelect")?.addEventListener("change", async (e) => {
+      await updateSettings({ combatSimTier: e.target.value }, true);
     });
 
     root.querySelector("#peSlotOverride")?.addEventListener("change", (e) => {
