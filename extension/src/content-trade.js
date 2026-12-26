@@ -60,7 +60,10 @@
       domObserver?.disconnect();
     } catch {}
     const el = document.getElementById("pe-scored-summary");
-    if (el) el.textContent = "Extension updated - refresh this tab (F5)";
+    if (el) {
+      el.classList.add("is-warn");
+      el.textContent = "Extension updated - refresh this tab (F5)";
+    }
   }
 
   async function safeSendMessage(payload) {
@@ -751,9 +754,33 @@
     renderDrawer(root);
   }
 
+  let transientSummary = null;
+  let transientSummaryTimer = null;
+
+  function setTransientSummary(text, { isWarn = false, durationMs = 7000 } = {}) {
+    transientSummary = { text, isWarn, expiresAt: Date.now() + durationMs };
+    const el = document.getElementById("pe-scored-summary");
+    if (el) {
+      el.classList.toggle("is-warn", Boolean(isWarn));
+      el.textContent = text;
+    }
+    if (transientSummaryTimer) clearTimeout(transientSummaryTimer);
+    transientSummaryTimer = setTimeout(() => {
+      transientSummaryTimer = null;
+      transientSummary = null;
+      updateDrawerSummary();
+    }, durationMs);
+  }
+
   function updateDrawerSummary(lastMs, simMs, simTier) {
     const el = document.getElementById("pe-scored-summary");
     if (!el) return;
+    if (transientSummary && Date.now() < transientSummary.expiresAt) {
+      el.classList.toggle("is-warn", Boolean(transientSummary.isWarn));
+      el.textContent = transientSummary.text;
+      return;
+    }
+    el.classList.remove("is-warn");
     const scored = Array.from(evalCache.values()).filter((r) => r?.ok);
     const upgrades = scored.filter((r) => r.compositePct > 0.5).length;
     const deals = scored.filter(isDealGem).length;
@@ -780,9 +807,12 @@
     }
 
     const b = state.activeBuild;
-    const buildsOptions = (state.builds || [])
-      .map((item) => `<option value="${esc(item.id)}" ${item.id === b?.id ? "selected" : ""}>${esc(item.name)} (${item.slotCount} slots)</option>`)
-      .join("");
+    const buildsOptions = [
+      ...(state.builds || []).map(
+        (item) => `<option value="${esc(item.id)}" ${item.id === b?.id ? "selected" : ""}>${esc(item.name)} (${item.slotCount} slots)</option>`
+      ),
+      `<option value="__swap_poeninja__">+ Switch character on poe.ninja ↗</option>`,
+    ].join("");
 
     const slotOptions = [
       `<option value="">Auto-detect slot</option>`,
@@ -868,7 +898,7 @@
         ${b ? `
           <div class="pe-char-row">
             <select id="peBuildSelect" class="pe-select" title="Active character">${buildsOptions}</select>
-            ${canRefreshChar ? `<button type="button" id="peRefreshChar" class="pe-icon-btn" title="Re-fetch latest character from ${esc(b.source)}">↻</button>` : ""}
+            ${canRefreshChar ? `<button type="button" id="peRefreshChar" class="pe-icon-btn" title="${b.source === "poe.ninja" ? "Refresh & sync character in background (Ctrl+click to open poe.ninja)" : `Re-fetch latest character from ${esc(b.source)}`}">↻</button>` : ""}
           </div>
           <div class="pe-char-meta">
             <span>${esc(b.ascendancy || b.className || "PoE2")} Lv ${b.level || 95}</span>
@@ -991,6 +1021,11 @@
     root.querySelector("#peCollapseDrawer")?.addEventListener("click", () => updateSettings({ drawerCollapsed: true }));
 
     root.querySelector("#peBuildSelect")?.addEventListener("change", async (e) => {
+      if (e.target.value === "__swap_poeninja__") {
+        e.target.value = state.activeBuild?.id || "";
+        window.open("https://poe.ninja/account", "_blank", "noopener");
+        return;
+      }
       const resp = await safeSendMessage({ type: "SELECT_BUILD", id: e.target.value });
       if (resp?.ok) {
         state = { ...state, ...resp };
@@ -1026,16 +1061,41 @@
     });
 
     root.querySelector("#peRefreshChar")?.addEventListener("click", async (e) => {
+      if ((e.ctrlKey || e.metaKey || e.shiftKey) && state.activeBuild?.source === "poe.ninja" && state.activeBuild?.sourceUrl) {
+        const base = String(state.activeBuild.sourceUrl).replace(/#.*$/, "");
+        window.open(base, "_blank", "noopener");
+        return;
+      }
       const btn = e.currentTarget;
       btn.disabled = true;
       btn.textContent = "…";
+      setTransientSummary("↻ Refreshing character in background...", { isWarn: false, durationMs: 25000 });
       try {
         const resp = await safeSendMessage({ type: "REFRESH_ACTIVE_BUILD" });
+        if (contextInvalidated) return;
         if (resp?.ok) {
-          await initState(true);
+          const lvl = resp.build?.level ? ` Lv ${resp.build.level}` : "";
+          const name = resp.build?.name || "character";
+          if (resp.onCooldown) {
+            const note = resp.cooldownNote || `poe.ninja cooldown${resp.lastFetched ? ` (fetched ${resp.lastFetched})` : ""}`;
+            setTransientSummary(`⏳ ${note} - using latest snapshot`, { isWarn: true, durationMs: 9000 });
+          } else if (resp.refreshed) {
+            setTransientSummary(`✓ Refreshed ${name}${lvl} from poe.ninja`, { isWarn: false, durationMs: 5500 });
+          } else {
+            const fetchedPart = resp.lastFetched ? ` (fetched ${resp.lastFetched})` : "";
+            setTransientSummary(`✓ Synced ${name}${lvl}${fetchedPart}`, { isWarn: false, durationMs: 5000 });
+          }
+          if (!resp.build?.updatedAt || state.activeBuild?.updatedAt !== resp.build.updatedAt) {
+            await initState(true);
+          }
+        } else if (resp?.openedForLogin) {
+          setTransientSummary(`⚠ ${resp.error || "Sign in to poe.ninja in the opened tab."}`, { isWarn: true, durationMs: 12000 });
+        } else if (resp?.needsPageSync && resp.syncUrl) {
+          const base = String(resp.syncUrl).replace(/#.*$/, "");
+          window.open(`${base}#pe_auto_sync=1`, "_blank", "noopener");
+          setTransientSummary("Opened poe.ninja tab to auto-sync latest character...", { isWarn: true, durationMs: 8000 });
         } else {
-          const el = document.getElementById("pe-scored-summary");
-          if (el) el.textContent = `⚠ ${resp?.error || "Refresh failed"}`;
+          setTransientSummary(`⚠ ${resp?.error || "Refresh failed"}`, { isWarn: true, durationMs: 8000 });
         }
       } finally {
         btn.disabled = false;

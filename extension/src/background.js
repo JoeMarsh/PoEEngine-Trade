@@ -134,13 +134,20 @@ async function writeBuilds(builds, activeId) {
   });
 }
 
+function normalizeSourceUrl(url) {
+  return String(url || "").trim().replace(/#.*$/, "").replace(/\/+$/, "");
+}
+
 async function upsertBuildProfile(profile) {
   const { builds } = await readStorage();
+  const normUrl = normalizeSourceUrl(profile.sourceUrl);
+  if (normUrl) profile.sourceUrl = normUrl;
   const idx = builds.findIndex(
     (b) =>
       b.id === profile.id ||
-      (profile.sourceUrl && b.sourceUrl && b.sourceUrl === profile.sourceUrl) ||
-      (profile.source === "poeengine" && b.source === "poeengine" && b.name === profile.name)
+      (normUrl && b.sourceUrl && normalizeSourceUrl(b.sourceUrl) === normUrl) ||
+      (profile.source && b.source === profile.source && profile.name && b.name === profile.name &&
+        (profile.source === "poeengine" || profile.source === "poe.ninja"))
   );
   if (idx >= 0) {
     profile.id = builds[idx].id;
@@ -149,6 +156,23 @@ async function upsertBuildProfile(profile) {
   builds.unshift(profile);
   await writeBuilds(builds, profile.id);
   return profile;
+}
+
+async function ensureProfileCombatStats(profile) {
+  if (!profile || profile.combat || !profile.pobCode) return profile;
+  try {
+    const upgraded = await buildProfileFromPob(profile.pobCode, {
+      id: profile.id,
+      name: profile.name,
+      source: profile.source,
+      sourceUrl: profile.sourceUrl,
+      ascendancy: profile.ascendancy,
+      mainSkill: profile.mainSkill,
+    });
+    return await upsertBuildProfile(upgraded);
+  } catch {
+    return profile;
+  }
 }
 
 async function fetchPoeNinjaPob(url) {
@@ -211,7 +235,10 @@ async function handleImportBuild(msg) {
 
 async function handleGetState() {
   const { builds, activeId, guides, settings } = await readStorage();
-  const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
+  let activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
+  if (activeBuild && !activeBuild.combat && activeBuild.pobCode) {
+    activeBuild = await ensureProfileCombatStats(activeBuild);
+  }
   const accel = await getWasmAccel();
   const slotRankings = activeBuild ? rankSlotsForUpgrade(accel, activeBuild) : [];
   const { guide: activeGuide, stage: activeGuideStage, stageIndex: activeGuideStageIdx } =
@@ -296,9 +323,12 @@ async function handleGetState() {
 
 async function handleEvalBatch(msg) {
   const { builds, activeId, guides, settings } = await readStorage();
-  const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
+  let activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
   if (!activeBuild) {
     return { ok: false, noBuild: true, error: "Import a character build first." };
+  }
+  if (!activeBuild.combat && activeBuild.pobCode) {
+    activeBuild = await ensureProfileCombatStats(activeBuild);
   }
 
   const accel = await getWasmAccel();
@@ -411,20 +441,217 @@ async function handleBuildSlotSearch(msg) {
   return { ok: true, ...spec, slotInfo };
 }
 
-async function handleRefreshActiveBuild() {
+async function revealTab(tabId, windowId) {
+  try {
+    await chrome.tabs.update(tabId, { active: true });
+    if (windowId != null && chrome.windows?.update) {
+      await chrome.windows.update(windowId, { focused: true });
+    }
+  } catch {
+    // ignore if tab/window was closed
+  }
+}
+
+const pendingBgSyncs = new Map();
+
+function settlePendingBgSync(tabId, result, { closeTab = false, showTab = false, windowId = null } = {}) {
+  const entry = pendingBgSyncs.get(tabId);
+  if (!entry) return false;
+  pendingBgSyncs.delete(tabId);
+  clearTimeout(entry.timer);
+  if (closeTab) {
+    chrome.tabs.remove(tabId).catch(() => {});
+  } else if (showTab) {
+    revealTab(tabId, windowId);
+  }
+  entry.resolve(result);
+  return true;
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    settlePendingBgSync(tabId, {
+      ok: false,
+      error: "poe.ninja background sync tab was closed before finishing.",
+    });
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!pendingBgSyncs.has(tabId)) return;
+    if (changeInfo.status !== "complete" || tab?.pendingUrl) return;
+    const url = tab?.url || "";
+    const isCharPage = /^https:\/\/poe\.ninja\/(?:poe2\/)?(?:profile|builds)\/.+\/character\/[^/?#]+/i.test(url);
+    if (!url || !isCharPage) {
+      settlePendingBgSync(
+        tabId,
+        {
+          ok: false,
+          openedForLogin: true,
+          error: "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.",
+        },
+        { showTab: true, windowId: tab?.windowId }
+      );
+    }
+  });
+}
+
+function sendTabMessageWithTimeout(tabId, payload, timeoutMs = 18000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out talking to open poe.ninja tab.")), timeoutMs);
+    chrome.tabs.sendMessage(tabId, payload, (reply) => {
+      clearTimeout(timer);
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve(reply);
+      }
+    });
+  });
+}
+
+async function syncPoeNinjaInBackground(activeBuild, srcUrl) {
+  const normTarget = normalizeSourceUrl(srcUrl).toLowerCase();
+
+  // 1. Reuse an already-open tab for this exact character silently (zero new tabs)
+  try {
+    const tabs = await chrome.tabs.query({ url: "https://poe.ninja/*" });
+    const match = tabs.find(
+      (t) => t.id != null && !t.discarded && normalizeSourceUrl(t.url).toLowerCase() === normTarget
+    );
+    if (match) {
+      try {
+        const reply = await sendTabMessageWithTimeout(match.id, { type: "PE_NINJA_TRIGGER_SYNC" }, 18000);
+        if (reply?.ok) {
+          const { builds } = await readStorage();
+          const latest = builds.find((b) => b.id === activeBuild.id) || reply.build || activeBuild;
+          const accel = await getWasmAccel();
+          return {
+            ok: true,
+            build: latest,
+            slotRankings: rankSlotsForUpgrade(accel, latest),
+            reusedTab: true,
+            refreshed: Boolean(reply.refreshed),
+            onCooldown: Boolean(reply.onCooldown),
+            cooldownNote: reply.cooldownNote || "",
+            lastFetched: reply.lastFetched || "",
+          };
+        }
+        if (reply?.needsLogin) {
+          await revealTab(match.id, match.windowId);
+          return {
+            ok: false,
+            openedForLogin: true,
+            error: reply.error || "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.",
+          };
+        }
+      } catch {
+        // Tab not ready or stale script; fall through to quiet background tab
+      }
+    }
+  } catch {
+    // Ignore query restrictions and fall through to background tab
+  }
+
+  // 2. Open an inactive background tab, sync silently, and auto-close on success.
+  // Only reveal the tab if login or verification is needed.
+  let bgTab;
+  try {
+    bgTab = await chrome.tabs.create({ url: `${srcUrl}#pe_auto_sync=1&pe_bg=1`, active: false });
+  } catch {
+    return {
+      ok: false,
+      needsPageSync: true,
+      syncUrl: srcUrl,
+      message: "Opening poe.ninja to auto-sync latest character...",
+    };
+  }
+
+  if (!bgTab || bgTab.id == null) {
+    return {
+      ok: false,
+      needsPageSync: true,
+      syncUrl: srcUrl,
+    };
+  }
+
+  const outcome = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      settlePendingBgSync(
+        bgTab.id,
+        {
+          ok: false,
+          openedForLogin: true,
+          error: "Opened poe.ninja tab - sign in or complete check, then click Refresh & Sync.",
+        },
+        { showTab: true, windowId: bgTab.windowId }
+      );
+    }, 22000);
+    pendingBgSyncs.set(bgTab.id, { resolve, timer, srcUrl });
+  });
+
+  if (!outcome?.ok) {
+    return outcome;
+  }
+
+  const { builds } = await readStorage();
+  const latest = builds.find((b) => b.id === activeBuild.id) || outcome.build || activeBuild;
+  const accel = await getWasmAccel();
+  return {
+    ok: true,
+    build: latest,
+    slotRankings: rankSlotsForUpgrade(accel, latest),
+    backgroundTab: true,
+    refreshed: Boolean(outcome.refreshed),
+    onCooldown: Boolean(outcome.onCooldown),
+    cooldownNote: outcome.cooldownNote || "",
+    lastFetched: outcome.lastFetched || "",
+  };
+}
+
+async function handleRefreshActiveBuild(msg = {}) {
   const { builds, activeId } = await readStorage();
   const activeBuild = builds.find((b) => b.id === activeId) || builds[0] || null;
   if (!activeBuild) throw new Error("No active build to refresh.");
-  if (!activeBuild.sourceUrl || !/(?:poe\.ninja|pobb\.in)/i.test(activeBuild.sourceUrl)) {
-    throw new Error("This build was pasted manually. Re-paste a fresh PoB code or sync from poe.ninja.");
+  const srcUrl = normalizeSourceUrl(activeBuild.sourceUrl);
+  if (srcUrl && /pobb\.in\//i.test(srcUrl)) {
+    return handleImportBuild({
+      input: srcUrl,
+      id: activeBuild.id,
+      name: activeBuild.name,
+      source: activeBuild.source,
+      sourceUrl: srcUrl,
+    });
   }
-  return handleImportBuild({
-    input: activeBuild.sourceUrl,
-    id: activeBuild.id,
-    name: activeBuild.name,
-    source: activeBuild.source,
-    sourceUrl: activeBuild.sourceUrl,
-  });
+  if (srcUrl && /poe\.ninja\//i.test(srcUrl)) {
+    if (!activeBuild.combat && activeBuild.pobCode) {
+      await ensureProfileCombatStats(activeBuild);
+    }
+    if (msg.openVisible) {
+      return {
+        ok: false,
+        needsPageSync: true,
+        syncUrl: srcUrl,
+        message: "Opening poe.ninja to auto-sync latest character...",
+      };
+    }
+    return syncPoeNinjaInBackground(activeBuild, srcUrl);
+  }
+  if (activeBuild.pobCode) {
+    const refreshed = await buildProfileFromPob(activeBuild.pobCode, {
+      id: activeBuild.id,
+      name: activeBuild.name,
+      source: activeBuild.source,
+      sourceUrl: activeBuild.sourceUrl,
+      ascendancy: activeBuild.ascendancy,
+      mainSkill: activeBuild.mainSkill,
+    });
+    const saved = await upsertBuildProfile(refreshed);
+    const accel = await getWasmAccel();
+    return { ok: true, build: saved, slotRankings: rankSlotsForUpgrade(accel, saved) };
+  }
+  throw new Error("Re-paste a fresh PoB2 code or sync from poe.ninja.");
 }
 
 async function handleSyncFromPoeEngine(msg) {
@@ -471,7 +698,7 @@ async function handleSyncFromPoeEngine(msg) {
   return { ok: true, syncedCount, guidesCount, activeBuild: lastSaved };
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== "string") return false;
 
   (async () => {
@@ -515,7 +742,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return handleBuildSlotSearch(msg);
 
       case "REFRESH_ACTIVE_BUILD":
-        return handleRefreshActiveBuild();
+        return handleRefreshActiveBuild(msg);
+
+      case "PE_BG_SYNC_DONE": {
+        const tabId = sender?.tab?.id;
+        if (tabId != null) {
+          settlePendingBgSync(
+            tabId,
+            {
+              ok: Boolean(msg.ok),
+              build: msg.build || null,
+              refreshed: Boolean(msg.refreshed),
+              onCooldown: Boolean(msg.onCooldown),
+              cooldownNote: msg.cooldownNote || "",
+              lastFetched: msg.lastFetched || "",
+              openedForLogin: Boolean(msg.needsLogin),
+              error: msg.error || "",
+            },
+            {
+              closeTab: Boolean(msg.ok) || (!msg.needsLogin && !msg.revealTab),
+              showTab: Boolean(msg.needsLogin || msg.revealTab),
+              windowId: sender?.tab?.windowId,
+            }
+          );
+        }
+        return { ok: true };
+      }
 
       case "SYNC_FROM_POEENGINE":
         return handleSyncFromPoeEngine(msg);

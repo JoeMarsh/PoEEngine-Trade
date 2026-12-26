@@ -491,6 +491,10 @@
   color: #86efac;
 }
 
+.pe-summary-line.is-warn {
+  color: #fcd34d;
+}
+
 .pe-controls-grid {
   padding: 6px 12px 10px;
   display: grid;
