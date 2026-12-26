@@ -1,0 +1,433 @@
+// Weakest-slot upgrade headroom ranker & native PoE2 `/trade2` B64Gzip weighted-sum URL builder.
+// Stat IDs and category slugs mirror `Pathofexile2BuildEngine/src/poe2_engine/trade_links.py`
+// (verified against GGG's official `/api/trade2/data/stats` and `/api/trade2/data/filters`).
+
+import { bytesToBase64Url } from "./pob-codec.js";
+
+export const TRADE2_BASE_URL = "https://www.pathofexile.com/trade2/search/poe2";
+
+export const DEFAULT_POE2_LEAGUES = [
+  "Forbidden Rites",
+  "HC Forbidden Rites",
+  "Standard",
+  "Hardcore",
+];
+
+export const SLOT_FALLBACK_CATEGORY = Object.freeze({
+  "Body Armour": "armour.chest",
+  Helmet: "armour.helmet",
+  Gloves: "armour.gloves",
+  Boots: "armour.boots",
+  Amulet: "accessory.amulet",
+  "Ring 1": "accessory.ring",
+  "Ring 2": "accessory.ring",
+  "Ring 3": "accessory.ring",
+  Belt: "accessory.belt",
+});
+
+export const STAT_IDS = Object.freeze({
+  pseudo_life: "pseudo.pseudo_total_life",
+  pseudo_es: "pseudo.pseudo_total_energy_shield",
+  pseudo_ele_res: "pseudo.pseudo_total_elemental_resistance",
+  pseudo_chaos_res: "pseudo.pseudo_total_chaos_resistance",
+  pseudo_attrs: "pseudo.pseudo_total_attributes",
+  pseudo_ms: "pseudo.pseudo_increased_movement_speed",
+  move_speed: "explicit.stat_2250533757",
+  spirit_a: "explicit.stat_2704225257",
+  spirit_b: "explicit.stat_3981240776",
+  attack_speed: "explicit.stat_681332047",
+  cast_speed: "explicit.stat_2891184298",
+  spell_damage: "explicit.stat_2974417149",
+  chaos_damage: "explicit.stat_736967255",
+  lightning_damage: "explicit.stat_2231156303",
+  cold_damage: "explicit.stat_3291658075",
+  fire_damage: "explicit.stat_3962278098",
+  phys_pct: "explicit.stat_1509134228",
+  flat_phys_attacks: "explicit.stat_3032590688",
+  flat_light_attacks: "explicit.stat_1754445556",
+  flat_cold_attacks: "explicit.stat_4067062424",
+  flat_fire_attacks: "explicit.stat_1573130764",
+  crit_chance: "explicit.stat_587431675",
+  crit_chance_spells: "explicit.stat_737908626",
+  crit_dmg: "explicit.stat_3556824919",
+  mana_regen: "explicit.stat_789117908",
+  max_es_pct: "explicit.stat_2482852589",
+  lvl_all_skills: "explicit.stat_4283407333",
+  lvl_spell: "explicit.stat_124131830",
+  lvl_projectile: "explicit.stat_1202301673",
+  lvl_melee: "explicit.stat_9187492",
+  lvl_minion: "explicit.stat_2162097452",
+});
+
+export function inferTradeCategory(slotName, parsedItem) {
+  if (SLOT_FALLBACK_CATEGORY[slotName]) return SLOT_FALLBACK_CATEGORY[slotName];
+  if (/jewel/i.test(slotName || "")) return "jewel";
+  const combined = `${parsedItem?.item_class || ""} ${parsedItem?.item_type || ""} ${parsedItem?.base_name || ""}`.toLowerCase();
+  if (/buckler/.test(combined)) return "armour.buckler";
+  if (/shield/.test(combined)) return "armour.shield";
+  if (/quiver/.test(combined)) return "armour.quiver";
+  if (/focus|foci/.test(combined)) return "armour.focus";
+  if (/quarterstaff|quarterstaves/.test(combined)) return "weapon.warstaff";
+  if (/crossbow/.test(combined)) return "weapon.crossbow";
+  if (/\bbow\b|bows/.test(combined)) return "weapon.bow";
+  if (/wand/.test(combined)) return "weapon.wand";
+  if (/sceptre/.test(combined)) return "weapon.sceptre";
+  if (/staff|staves/.test(combined)) return "weapon.staff";
+  if (/spear/.test(combined)) return "weapon.spear";
+  if (/flail/.test(combined)) return "weapon.flail";
+  if (/talisman/.test(combined)) return "weapon.talisman";
+  if (/two hand mace/.test(combined)) return "weapon.twomace";
+  if (/mace/.test(combined)) return "weapon.onemace";
+  if (/two hand sword/.test(combined)) return "weapon.twosword";
+  if (/sword/.test(combined)) return "weapon.onesword";
+  if (/two hand axe/.test(combined)) return "weapon.twoaxe";
+  if (/axe/.test(combined)) return "weapon.oneaxe";
+  if (/dagger/.test(combined)) return "weapon.dagger";
+  if (/claw/.test(combined)) return "weapon.claw";
+  return null;
+}
+
+export async function encodeTrade2Query(queryObj) {
+  const raw = new TextEncoder().encode(JSON.stringify(queryObj));
+  const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip"));
+  const gz = new Uint8Array(await new Response(stream).arrayBuffer());
+  return bytesToBase64Url(gz);
+}
+
+export async function decodeTrade2Query(slug) {
+  let clean = String(slug || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  const pad = clean.length % 4;
+  if (pad) clean += "=".repeat(4 - pad);
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+  return JSON.parse(new TextDecoder("utf-8").decode(raw));
+}
+
+function sumStat(parsed, statNames) {
+  const set = new Set(statNames);
+  let total = 0;
+  for (const m of parsed?.mods || []) {
+    if (m.type === "BASE" && set.has(m.stat)) {
+      total += Number(m.value || 0);
+    }
+  }
+  return total;
+}
+
+function findMovementSpeed(parsed) {
+  for (const m of parsed?.mods || []) {
+    if (m.stat === "MovementSpeed" && m.type === "INC") return Number(m.value || 0);
+  }
+  for (const ml of parsed?.matched_lines || []) {
+    const hit = /(\d+)% increased Movement Speed/i.exec(ml.line || "");
+    if (hit) return Number(hit[1]);
+  }
+  return 0;
+}
+
+/**
+ * Rank all tradeable equipped gear slots in a build by Upgrade Headroom (highest first).
+ */
+export function rankSlotsForUpgrade(accel, buildProfile) {
+  const equippedSlots = Array.isArray(buildProfile?.equippedSlots) ? buildProfile.equippedSlots : [];
+  const stats = buildProfile?.stats || {};
+  const isEsHeavy = Number(stats.energy_shield || 0) > Number(stats.life || 0) * 0.45;
+  const isAttack = Number(stats.is_attack ?? 1) !== 0;
+
+  const ranked = [];
+
+  for (const eq of equippedSlots) {
+    if (/Flask|Charm|Swap/i.test(eq.slot)) continue;
+    const parsed = accel.parseItem(eq.raw);
+    const category = inferTradeCategory(eq.slot, parsed);
+    if (!category || category === "jewel") continue;
+
+    const isUnique = parsed.rarity === "UNIQUE";
+    const modCount = (parsed.matched_lines || []).filter((l) => l.source === "explicit").length;
+    const life = sumStat(parsed, ["Life"]);
+    const eleRes = sumStat(parsed, ["FireResist", "ColdResist", "LightningResist"]) + sumStat(parsed, ["ElementalResist"]) * 3;
+    const chaosRes = sumStat(parsed, ["ChaosResist"]);
+    const ms = findMovementSpeed(parsed);
+    const weaponDps = Number(parsed.weapon_data?.total_dps || 0);
+    const armourEs = Number(parsed.armour_data?.energy_shield || 0);
+    const armourEv = Number(parsed.armour_data?.evasion || 0);
+    const armourAr = Number(parsed.armour_data?.armour || 0);
+
+    let headroom = 30;
+    const reasons = [];
+
+    if (isUnique) {
+      headroom = 18;
+      reasons.push("Unique slot (check higher roll / corruption)");
+    } else {
+      if (modCount <= 3) {
+        headroom += 28;
+        reasons.push(`Only ${modCount} explicit mods`);
+      } else if (modCount === 4) {
+        headroom += 15;
+        reasons.push("4 explicit mods (room for 5–6 mod upgrade)");
+      }
+
+      if (eq.slot === "Boots") {
+        if (ms < 25) {
+          headroom += 30;
+          reasons.push(`Low Movement Speed (${ms || 0}%)`);
+        } else if (ms < 30) {
+          headroom += 14;
+          reasons.push(`${ms}% MS (30–35% MS available)`);
+        }
+      }
+
+      if (eq.slot === "Weapon 1") {
+        if (isAttack && weaponDps > 0 && weaponDps < 550) {
+          headroom += 26;
+          reasons.push(`${Math.round(weaponDps)} Weapon DPS — big DPS headroom`);
+        } else if (isAttack && weaponDps > 0 && weaponDps < 750) {
+          headroom += 14;
+          reasons.push(`${Math.round(weaponDps)} Weapon DPS`);
+        } else if (!isAttack) {
+          const hasPlusLvl = (parsed.matched_lines || []).some((l) => /level of all .* skills/i.test(l.line));
+          if (!hasPlusLvl) {
+            headroom += 28;
+            reasons.push("No +Skill Levels on caster weapon");
+          }
+        }
+      } else if (/Ring|Belt|Amulet|Helmet|Gloves|Boots|Body Armour/.test(eq.slot)) {
+        if (!isEsHeavy && life < 65 && eq.slot !== "Amulet") {
+          headroom += 18;
+          reasons.push(life > 0 ? `Low Life (+${Math.round(life)})` : "Missing Life roll");
+        }
+        if (isEsHeavy && /Helmet|Body Armour|Gloves|Boots/.test(eq.slot) && armourEs < 200) {
+          headroom += 20;
+          reasons.push(`Low ES (${Math.round(armourEs)})`);
+        }
+        if (/Ring|Belt|Boots|Gloves|Helmet/.test(eq.slot) && eleRes < 45) {
+          headroom += 14;
+          reasons.push(`Low Ele Res (${Math.round(eleRes)}%)`);
+        }
+      }
+
+      if (Number(parsed.quality || 0) < 15 && (parsed.weapon_data || parsed.armour_data)) {
+        headroom += 6;
+      }
+      if (chaosRes === 0 && Number(buildProfile?.resistances?.chaos ?? 0) < 50 && /Ring|Belt|Amulet/.test(eq.slot)) {
+        headroom += 8;
+        reasons.push("Open room for Chaos Res");
+      }
+    }
+
+    if (!reasons.length) {
+      reasons.push(
+        weaponDps > 0
+          ? `${Math.round(weaponDps)} DPS · ${modCount} mods`
+          : `${Math.round(life)} Life · ${Math.round(eleRes)}% Ele Res · ${modCount} mods`
+      );
+    }
+
+    ranked.push({
+      slot: eq.slot,
+      name: eq.name,
+      base: eq.base,
+      rarity: parsed.rarity,
+      category,
+      headroom: Math.min(99, Math.max(10, Math.round(headroom))),
+      reason: reasons.slice(0, 2).join(" · "),
+      metrics: {
+        modCount,
+        life: Math.round(life),
+        eleRes: Math.round(eleRes),
+        chaosRes: Math.round(chaosRes),
+        ms,
+        weaponDps: Math.round(weaponDps),
+        armourEs: Math.round(armourEs),
+        armourEv: Math.round(armourEv),
+        armourAr: Math.round(armourAr),
+      },
+    });
+  }
+
+  ranked.sort((a, b) => b.headroom - a.headroom);
+  return ranked;
+}
+
+/**
+ * Build a native PoE2 `/trade2` weighted-sum search URL tailored to a specific slot & Divine budget.
+ */
+export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}) {
+  const league = String(options.league || DEFAULT_POE2_LEAGUES[0]).trim() || "Standard";
+  const maxDivines = Number(options.maxDivines || 0);
+  const mode = options.mode || "balanced";
+  const stats = buildProfile?.stats || {};
+  const isAttack = Number(stats.is_attack ?? 1) !== 0;
+  const isEsHeavy = Number(stats.energy_shield || 0) > Number(stats.life || 0) * 0.45;
+  const isCrit = Number(stats.crit_chance || 0) >= 25;
+  const needsChaosRes = Number(buildProfile?.resistances?.chaos ?? 0) < 60;
+
+  // Unique slot: search exact unique name within budget
+  if (slotInfo.rarity === "UNIQUE" && slotInfo.name) {
+    const query = {
+      status: { option: "available" },
+      name: slotInfo.name.replace(/^Foulborn\s+/i, "").trim(),
+      filters: {},
+      stats: [{ type: "and", filters: [] }],
+    };
+    if (maxDivines > 0) {
+      query.filters.trade_filters = {
+        disabled: false,
+        filters: {
+          price: maxDivines >= 1
+            ? { option: "divine", max: maxDivines }
+            : { option: "exalted", max: Math.max(1, Math.round(maxDivines * 150)) },
+        },
+      };
+    }
+    const slug = await encodeTrade2Query(query);
+    return {
+      url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
+      slug,
+      summary: `Unique: ${slotInfo.name}${maxDivines > 0 ? ` (≤ ${maxDivines} Div)` : ""}`,
+      query,
+    };
+  }
+
+  const filters = {
+    type_filters: {
+      filters: {
+        category: { option: slotInfo.category },
+        rarity: { option: "nonunique" },
+      },
+    },
+  };
+
+  if (maxDivines > 0) {
+    filters.trade_filters = {
+      disabled: false,
+      filters: {
+        price: maxDivines >= 1
+          ? { option: "divine", max: maxDivines }
+          : { option: "exalted", max: Math.max(1, Math.round(maxDivines * 150)) },
+      },
+    };
+  }
+
+  const andFilters = [];
+  const weightFilters = [];
+  const equipFilters = {};
+  const summaryParts = [slotInfo.slot];
+
+  const m = slotInfo.metrics || {};
+
+  // Slot-specific practical floor filters so results are immediate real upgrades
+  if (slotInfo.category === "armour.boots") {
+    const msFloor = Math.min(35, Math.max(25, (m.ms || 20)));
+    andFilters.push({ id: STAT_IDS.move_speed, value: { min: msFloor } });
+    summaryParts.push(`${msFloor}%+ MS`);
+  }
+
+  if (slotInfo.category.startsWith("weapon.")) {
+    if (isAttack && m.weaponDps > 100 && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(slotInfo.category)) {
+      const dpsFloor = Math.round(m.weaponDps * 1.05);
+      equipFilters.dps = { min: dpsFloor };
+      summaryParts.push(`≥${dpsFloor} DPS`);
+    } else if (!isAttack) {
+      weightFilters.push(
+        { id: STAT_IDS.lvl_spell, value: { weight: 35 } },
+        { id: STAT_IDS.spell_damage, value: { weight: 1.0 } },
+        { id: STAT_IDS.cast_speed, value: { weight: 2.5 } },
+        { id: STAT_IDS.crit_chance_spells, value: { weight: isCrit ? 1.5 : 0.4 } },
+        { id: STAT_IDS.mana_regen, value: { weight: 0.6 } }
+      );
+      summaryParts.push("Weighted Caster");
+    }
+  } else {
+    // Armour / Jewellery / Offhand weighted-sum scoring tailored to the character
+    const ehpBoost = mode === "hc" ? 1.6 : (mode === "dps" ? 0.7 : 1.0);
+    const dpsBoost = mode === "dps" ? 1.5 : (mode === "hc" ? 0.6 : 1.0);
+
+    if (!isEsHeavy) {
+      weightFilters.push({ id: STAT_IDS.pseudo_life, value: { weight: Number((1.2 * ehpBoost).toFixed(2)) } });
+    } else {
+      weightFilters.push({ id: STAT_IDS.pseudo_es, value: { weight: Number((1.1 * ehpBoost).toFixed(2)) } });
+      if (/Helmet|Body Armour|Gloves|Boots/.test(slotInfo.slot) && m.armourEs >= 80) {
+        const esFloor = Math.round(m.armourEs * 0.95);
+        equipFilters.es = { min: esFloor };
+        summaryParts.push(`≥${esFloor} ES`);
+      }
+    }
+
+    // Preserve needed resistances if the equipped item already carries substantial res
+    if (m.eleRes >= 35) {
+      const resFloor = Math.max(25, Math.round(m.eleRes * 0.65));
+      andFilters.push({ id: STAT_IDS.pseudo_ele_res, value: { min: resFloor } });
+      summaryParts.push(`${resFloor}%+ Ele Res`);
+    }
+    weightFilters.push({ id: STAT_IDS.pseudo_ele_res, value: { weight: Number((1.0 * ehpBoost).toFixed(2)) } });
+
+    if (needsChaosRes) {
+      weightFilters.push({ id: STAT_IDS.pseudo_chaos_res, value: { weight: Number((1.6 * ehpBoost).toFixed(2)) } });
+    }
+    weightFilters.push({ id: STAT_IDS.pseudo_attrs, value: { weight: 0.45 } });
+
+    if (slotInfo.category === "accessory.ring" || slotInfo.category === "armour.gloves") {
+      if (isAttack) {
+        weightFilters.push(
+          { id: STAT_IDS.flat_phys_attacks, value: { weight: Number((2.8 * dpsBoost).toFixed(2)) } },
+          { id: STAT_IDS.flat_light_attacks, value: { weight: Number((2.2 * dpsBoost).toFixed(2)) } },
+          { id: STAT_IDS.flat_cold_attacks, value: { weight: Number((2.2 * dpsBoost).toFixed(2)) } },
+          { id: STAT_IDS.flat_fire_attacks, value: { weight: Number((2.2 * dpsBoost).toFixed(2)) } },
+          { id: STAT_IDS.attack_speed, value: { weight: Number((3.5 * dpsBoost).toFixed(2)) } }
+        );
+      } else {
+        weightFilters.push(
+          { id: STAT_IDS.cast_speed, value: { weight: Number((3.5 * dpsBoost).toFixed(2)) } },
+          { id: STAT_IDS.mana_regen, value: { weight: Number((0.9 * dpsBoost).toFixed(2)) } }
+        );
+      }
+      if (isCrit) {
+        weightFilters.push({ id: STAT_IDS.crit_dmg, value: { weight: Number((1.8 * dpsBoost).toFixed(2)) } });
+      }
+    }
+
+    if (slotInfo.category === "accessory.amulet") {
+      weightFilters.push(
+        { id: STAT_IDS.lvl_all_skills, value: { weight: Number((45 * dpsBoost).toFixed(1)) } },
+        { id: STAT_IDS.spirit_a, value: { weight: 1.5 } },
+        { id: STAT_IDS.crit_dmg, value: { weight: Number((1.5 * dpsBoost).toFixed(2)) } }
+      );
+    }
+  }
+
+  if (Object.keys(equipFilters).length) {
+    filters.equipment_filters = { disabled: false, filters: equipFilters };
+  }
+
+  const statGroups = [{ type: "and", filters: andFilters }];
+  if (weightFilters.length) {
+    statGroups.push({
+      type: "weight",
+      value: { min: 1 },
+      filters: weightFilters,
+    });
+  }
+
+  if (maxDivines > 0) {
+    summaryParts.push(`≤ ${maxDivines} Div`);
+  }
+
+  const query = {
+    status: { option: "available" },
+    filters,
+    stats: statGroups,
+  };
+
+  const slug = await encodeTrade2Query(query);
+  return {
+    url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
+    slug,
+    summary: summaryParts.join(" · "),
+    query,
+  };
+}

@@ -1,0 +1,13 @@
+{
+  "accelBundle": "poe2_accel.wasm",
+  "accelBytes": 439610,
+  "accelSha256": "94694e14ab6acaa04b191404873e5a8f3308c70bbe316ecaa2c02b99e6ac024a",
+  "wasmAbiVersion": 1,
+  "templateCount": 5236,
+  "engineVersion": "3.2.0",
+  "treeVersion": "1_0",
+  "pobChannel": "preview",
+  "sourceVersion": "6bb423c270a9",
+  "source": "wasm",
+  "syncedAt": "2026-12-26T16:15:15.273Z"
+}

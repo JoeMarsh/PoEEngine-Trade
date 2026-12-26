@@ -1,0 +1,728 @@
+/**
+ * PoE Engine Trade Copilot — Content script for `https://www.pathofexile.com/trade2/*`.
+ *
+ * - Passively receives `/api/trade2/fetch/` item JSON from `trade-intercept.js` (with DOM fallback).
+ * - Batch-scores every visible result via local `poe2_accel.wasm` in `background.js` (<1ms/item).
+ * - Renders inline upgrade pills, Value/Divine, build-breaker warnings, open-socket rune craft
+ *   potential, hover/click stat diffs, in-place page sorting, and a Weakest-Slot Upgrade Hunter.
+ */
+(() => {
+  if (window.__POE_ENGINE_TRADE_UI__) return;
+  window.__POE_ENGINE_TRADE_UI__ = true;
+
+  const apiCache = new Map();      // trade row id -> raw /api/trade2/fetch entry
+  const evalCache = new Map();     // trade row id -> latest evaluation result
+  const pendingIds = new Set();    // queued row ids waiting for next micro-batch
+  const rowOriginalOrder = new WeakMap();
+  let nextOriginalIndex = 0;
+
+  let state = {
+    activeBuild: null,
+    builds: [],
+    settings: {
+      mode: "balanced",
+      exPerDivine: 150,
+      league: "Forbidden Rites",
+      liveAlertMinPct: 5,
+      liveAlertMaxDiv: 10,
+      drawerCollapsed: false,
+      autoSort: "none",
+    },
+    slotRankings: [],
+    wasm: null,
+  };
+
+  let flushTimer = null;
+  let forcedSlot = "";
+  let currentSort = "none";
+  let hunterBudgetDiv = 5;
+  let activeDrawerTab = "hunter"; // hunter | import | settings
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtSignedPct(val) {
+    const n = Number(val || 0);
+    const sign = n > 0 ? "+" : "";
+    return `${sign}${n.toFixed(1)}%`;
+  }
+
+  function fmtSignedInt(val) {
+    const n = Math.round(Number(val || 0));
+    if (n === 0) return "0";
+    return n > 0 ? `+${n.toLocaleString()}` : n.toLocaleString();
+  }
+
+  function detectLeagueFromPath() {
+    const m = /^\/trade2\/search\/poe2\/([^/?#]+)/i.exec(window.location.pathname);
+    if (m && m[1]) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
+    }
+    return state.settings.league || "Standard";
+  }
+
+  // Fallback DOM extractor for rows loaded before the fetch hook attached
+  function extractListingFromDom(rowEl, rowId) {
+    const nameEl = rowEl.querySelector(".itemHeader .itemName:not(.typeLine), .itemName:first-child");
+    const typeEl = rowEl.querySelector(".itemHeader .itemName.typeLine, .typeLine");
+    const name = nameEl ? nameEl.textContent.trim() : "";
+    const typeLine = typeEl ? typeEl.textContent.trim() : "";
+
+    const lines = [];
+    const headerCls = rowEl.querySelector(".itemHeader")?.className || "";
+    let rarity = "Rare";
+    if (/unique/i.test(headerCls)) rarity = "Unique";
+    else if (/magic/i.test(headerCls)) rarity = "Magic";
+    else if (/normal/i.test(headerCls)) rarity = "Normal";
+
+    lines.push(`Rarity: ${rarity}`);
+    if (name && name !== typeLine) lines.push(name);
+    if (typeLine) lines.push(typeLine);
+
+    const props = Array.from(rowEl.querySelectorAll(".property"))
+      .map((el) => el.textContent.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (props.length) {
+      lines.push("--------", ...props);
+    }
+
+    const req = rowEl.querySelector(".requirements");
+    if (req) {
+      const reqTxt = req.textContent.replace(/\s+/g, " ").trim();
+      if (reqTxt) lines.push("--------", reqTxt);
+    }
+
+    const modGroups = [
+      [".enchantMod", "(enchant)"],
+      [".runeMod", "(rune)"],
+      [".implicitMod", "(implicit)"],
+      [".fracturedMod", "(fractured)"],
+      [".explicitMod", ""],
+      [".desecratedMod", "(desecrated)"],
+      [".craftedMod", "(crafted)"],
+    ];
+    for (const [sel, tag] of modGroups) {
+      const mods = Array.from(rowEl.querySelectorAll(sel))
+        .map((el) => {
+          const clone = el.cloneNode(true);
+          clone.querySelectorAll(".lc.l, .lc.r, .d").forEach((n) => n.remove());
+          return clone.textContent.replace(/\s+/g, " ").trim();
+        })
+        .filter(Boolean);
+      if (mods.length) {
+        lines.push("--------");
+        for (const m of mods) {
+          lines.push(tag && !m.endsWith(tag) ? `${m} ${tag}` : m);
+        }
+      }
+    }
+
+    if (rowEl.querySelector(".corrupted, .unmet")) {
+      const txt = rowEl.textContent || "";
+      if (/\bCorrupted\b/.test(txt)) lines.push("--------", "Corrupted");
+    }
+
+    // Parse visible price from `.price`
+    let price = null;
+    const priceEl = rowEl.querySelector(".price");
+    if (priceEl) {
+      const pTxt = priceEl.textContent.replace(/\s+/g, " ").trim();
+      const amtMatch = /(\d+(?:\.\d+)?)/.exec(pTxt);
+      const curImg = priceEl.querySelector("img[alt], img[title], .currency-text span");
+      const rawCur = (curImg?.getAttribute("alt") || curImg?.getAttribute("title") || curImg?.textContent || pTxt).toLowerCase();
+      let currency = "";
+      if (/divine/.test(rawCur)) currency = "divine";
+      else if (/exalted/.test(rawCur)) currency = "exalted";
+      else if (/chaos/.test(rawCur)) currency = "chaos";
+      else if (/annul/.test(rawCur)) currency = "annul";
+      else if (/alch/.test(rawCur)) currency = "alch";
+      else if (/regal/.test(rawCur)) currency = "regal";
+      else if (/mirror/.test(rawCur)) currency = "mirror";
+      if (amtMatch && currency) {
+        price = { amount: Number(amtMatch[1]), currency };
+      }
+    }
+
+    return {
+      id: rowId,
+      itemText: lines.join("\n"),
+      price,
+    };
+  }
+
+  function findTradeRows() {
+    return Array.from(document.querySelectorAll(".resultset .row[data-id]"));
+  }
+
+  function queueVisibleRows(forceReeval = false) {
+    if (!state.activeBuild) return;
+    const rows = findTradeRows();
+    for (const row of rows) {
+      if (!rowOriginalOrder.has(row)) {
+        rowOriginalOrder.set(row, nextOriginalIndex++);
+      }
+      const id = row.getAttribute("data-id");
+      if (!id) continue;
+      if (forceReeval || !evalCache.has(id)) {
+        pendingIds.add(id);
+      } else {
+        renderRowBadge(row, evalCache.get(id));
+      }
+    }
+    scheduleBatchFlush();
+  }
+
+  function scheduleBatchFlush() {
+    if (flushTimer || !pendingIds.size) return;
+    flushTimer = setTimeout(flushBatch, 90);
+  }
+
+  async function flushBatch() {
+    flushTimer = null;
+    if (!pendingIds.size || !state.activeBuild) return;
+
+    const batchIds = Array.from(pendingIds).slice(0, 40);
+    batchIds.forEach((id) => pendingIds.delete(id));
+
+    const listings = [];
+    const rowById = new Map();
+    for (const row of findTradeRows()) {
+      const id = row.getAttribute("data-id");
+      if (id) rowById.set(id, row);
+    }
+
+    for (const id of batchIds) {
+      const cached = apiCache.get(id);
+      if (cached) {
+        listings.push({ id, item: cached.item, listing: cached.listing });
+      } else {
+        const row = rowById.get(id);
+        if (row) {
+          listings.push(extractListingFromDom(row, id));
+        }
+      }
+    }
+
+    if (!listings.length) return;
+
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        type: "EVAL_ITEMS_BATCH",
+        listings,
+        mode: state.settings.mode,
+        exPerDivine: state.settings.exPerDivine,
+        forcedSlot,
+      });
+
+      if (resp?.ok && resp.results) {
+        for (const [id, res] of Object.entries(resp.results)) {
+          evalCache.set(id, res);
+          const row = rowById.get(id);
+          if (row) renderRowBadge(row, res);
+        }
+        updateDrawerSummary(resp.totalMs);
+        if (currentSort !== "none") {
+          applyRowSort(currentSort);
+        }
+      }
+    } catch {
+      // service worker waking or reloading
+    }
+
+    if (pendingIds.size) {
+      scheduleBatchFlush();
+    }
+  }
+
+  function isDealGem(res) {
+    if (!res?.ok) return false;
+    const minPct = Number(state.settings.liveAlertMinPct || 5);
+    const maxDiv = Number(state.settings.liveAlertMaxDiv || 10);
+    const hasHighBreaker = (res.buildBreakers || []).some((w) => w.severity === "high");
+    if (hasHighBreaker) return false;
+    if (res.compositePct < minPct) return false;
+    if (maxDiv > 0 && res.price?.divineValue > 0 && res.price.divineValue > maxDiv) return false;
+    return true;
+  }
+
+  function buildVerifyUrl(itemText) {
+    try {
+      const b64 = btoa(unescape(encodeURIComponent(itemText)));
+      return `https://poeengine.com/#pe_trade_check=${encodeURIComponent(b64)}`;
+    } catch {
+      return "https://poeengine.com/";
+    }
+  }
+
+  function renderRowBadge(rowEl, res) {
+    if (!rowEl || !res) return;
+
+    let strip = rowEl.querySelector(":scope > .pe-trade-strip, .pe-trade-strip");
+    if (!strip) {
+      strip = document.createElement("div");
+      strip.className = "pe-trade-strip";
+      const anchor = rowEl.querySelector(".middle") || rowEl.querySelector(".right") || rowEl;
+      anchor.appendChild(strip);
+    }
+
+    rowEl.classList.toggle("pe-trade-row-gem", isDealGem(res));
+
+    if (!res.ok) {
+      strip.innerHTML = `<span class="pe-pill pe-pill-muted">PoE Engine: ${esc(res.error || "Unable to score")}</span>`;
+      return;
+    }
+
+    const score = res.compositePct;
+    const scoreTone = score >= 3 ? "pe-pill-up" : (score <= -2 ? "pe-pill-down" : "pe-pill-neutral");
+    const dealTag = isDealGem(res)
+      ? `<span class="pe-pill pe-pill-deal" title="Meets your upgrade & budget alert threshold">★ DEAL</span>`
+      : "";
+    const slotTag = res.matchedSlot
+      ? `<span class="pe-pill pe-pill-slot">vs ${esc(res.matchedSlot)}</span>`
+      : `<span class="pe-pill pe-pill-slot">Baseline</span>`;
+
+    const dpsTone = res.dpsPct > 0.4 ? "pe-pos" : (res.dpsPct < -0.4 ? "pe-neg" : "pe-neu");
+    const ehpTone = res.ehpPct > 0.4 ? "pe-pos" : (res.ehpPct < -0.4 ? "pe-neg" : "pe-neu");
+
+    const valChip = res.valuePerDivine !== null && res.price?.label
+      ? `<span class="pe-pill pe-pill-val" title="Upgrade % per Divine (${esc(res.price.label)})">+${res.valuePerDivine.toFixed(1)}% / Div</span>`
+      : "";
+
+    const craftChip = res.craftPotential && res.craftPotential.gainOverListed >= 0.8
+      ? `<span class="pe-pill pe-pill-craft" title="${esc(res.craftPotential.notes.join(" · "))}">✨ ${fmtSignedPct(res.craftPotential.compositePct)} w/ ${esc(res.craftPotential.notes[0])}</span>`
+      : (res.craftPotential?.notes?.length
+          ? `<span class="pe-pill pe-pill-open">${esc(res.craftPotential.notes.join(" · "))}</span>`
+          : "");
+
+    const breakersHtml = (res.buildBreakers || [])
+      .slice(0, 3)
+      .map((w) => `<span class="pe-pill pe-pill-warn" title="${esc(w.detail)}">⚠ ${esc(w.label)}</span>`)
+      .join("");
+
+    const exactChip = res.needsExactPob
+      ? `<span class="pe-pill pe-pill-exact" title="${esc((res.exactReasons || []).join("; "))}">⚡ Fast est.</span>`
+      : "";
+
+    const d = res.deltas || {};
+    const statDiffItems = [];
+    if (d.life) statDiffItems.push(["Life", fmtSignedInt(d.life), d.life > 0]);
+    if (d.es) statDiffItems.push(["ES", fmtSignedInt(d.es), d.es > 0]);
+    if (d.armour) statDiffItems.push(["Armour", fmtSignedInt(d.armour), d.armour > 0]);
+    if (d.evasion) statDiffItems.push(["Evasion", fmtSignedInt(d.evasion), d.evasion > 0]);
+    if (d.spirit) statDiffItems.push(["Spirit", fmtSignedInt(d.spirit), d.spirit > 0]);
+    if (d.fireRes) statDiffItems.push(["Fire Res", `${fmtSignedInt(d.fireRes)}%`, d.fireRes > 0]);
+    if (d.coldRes) statDiffItems.push(["Cold Res", `${fmtSignedInt(d.coldRes)}%`, d.coldRes > 0]);
+    if (d.lightningRes) statDiffItems.push(["Light Res", `${fmtSignedInt(d.lightningRes)}%`, d.lightningRes > 0]);
+    if (d.chaosRes) statDiffItems.push(["Chaos Res", `${fmtSignedInt(d.chaosRes)}%`, d.chaosRes > 0]);
+
+    const detailHtml = `
+      <div class="pe-detail" hidden>
+        <div class="pe-detail-head">
+          <span>Comparing against <strong>${esc(res.oldItemName || res.matchedSlot || "baseline")}</strong>${res.oldItemBase ? ` (${esc(res.oldItemBase)})` : ""}</span>
+          <span class="pe-detail-ms">${res.elapsedMs != null ? `${res.elapsedMs} ms` : ""}</span>
+        </div>
+        ${res.weaponPreview?.active ? `<div class="pe-detail-line">Weapon local DPS: <strong>${Math.round(res.weaponPreview.oldDps)} → ${Math.round(res.weaponPreview.candDps)}</strong> (${fmtSignedPct(res.weaponPreview.ratioPct)})</div>` : ""}
+        ${statDiffItems.length ? `<div class="pe-diff-grid">${statDiffItems.map(([k, v, pos]) => `<span class="pe-diff-item"><span>${esc(k)}</span><strong class="${pos ? "pe-pos" : "pe-neg"}">${esc(v)}</strong></span>`).join("")}</div>` : ""}
+        ${res.craftPotential ? `<div class="pe-detail-line pe-craft-line">✨ Craft potential: <strong>${fmtSignedPct(res.craftPotential.compositePct)}</strong> (${esc(res.craftPotential.notes.join(" + "))})</div>` : ""}
+        ${(res.buildBreakers || []).length ? `<ul class="pe-breaker-list">${res.buildBreakers.map((w) => `<li>⚠ ${esc(w.detail)}</li>`).join("")}</ul>` : ""}
+        ${res.needsExactPob ? `<div class="pe-detail-line pe-exact-line">⚡ ${esc((res.exactReasons || []).join(" · "))}</div>` : ""}
+        <div class="pe-detail-actions">
+          <button type="button" class="pe-mini-btn" data-pe-copy>Copy Item for PoB2</button>
+          <a class="pe-mini-btn pe-mini-gold" href="${esc(buildVerifyUrl(res.itemText))}" target="_blank" rel="noopener">Verify Exact on PoE Engine ↗</a>
+        </div>
+      </div>
+    `;
+
+    strip.innerHTML = `
+      <div class="pe-strip-row">
+        ${dealTag}
+        <span class="pe-pill ${scoreTone}"><strong>${fmtSignedPct(score)}</strong></span>
+        <span class="pe-pill pe-pill-metrics">
+          DPS <strong class="${dpsTone}">${fmtSignedPct(res.dpsPct)}</strong>
+          · EHP <strong class="${ehpTone}">${fmtSignedPct(res.ehpPct)}</strong>
+        </span>
+        ${slotTag}
+        ${valChip}
+        ${craftChip}
+        ${breakersHtml}
+        ${exactChip}
+        <button type="button" class="pe-toggle-detail" title="Show full stat diff">Details ▾</button>
+      </div>
+      ${detailHtml}
+    `;
+
+    const toggleBtn = strip.querySelector(".pe-toggle-detail");
+    const detailEl = strip.querySelector(".pe-detail");
+    toggleBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = detailEl.hidden;
+      detailEl.hidden = !open;
+      toggleBtn.textContent = open ? "Hide ▴" : "Details ▾";
+    });
+
+    strip.querySelector("[data-pe-copy]")?.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const btn = e.currentTarget;
+      try {
+        await navigator.clipboard.writeText(res.itemText);
+        btn.textContent = "✓ Copied!";
+        setTimeout(() => { btn.textContent = "Copy Item for PoB2"; }, 1800);
+      } catch {
+        btn.textContent = "Copy failed";
+      }
+    });
+  }
+
+  function applyRowSort(sortMode) {
+    currentSort = sortMode;
+    const container = document.querySelector(".resultset");
+    if (!container) return;
+    const rows = Array.from(container.querySelectorAll(":scope > .row[data-id]"));
+    if (rows.length < 2) return;
+
+    const scoreFor = (row) => {
+      const id = row.getAttribute("data-id");
+      const r = evalCache.get(id);
+      if (sortMode === "none") return -(rowOriginalOrder.get(row) ?? 0);
+      if (!r || !r.ok) return -999999;
+      if (sortMode === "upgrade") return r.compositePct;
+      if (sortMode === "value") return r.valuePerDivine ?? -99999;
+      if (sortMode === "dps") return r.dpsPct;
+      if (sortMode === "ehp") return r.ehpPct;
+      return 0;
+    };
+
+    rows.sort((a, b) => scoreFor(b) - scoreFor(a));
+    for (const row of rows) {
+      container.appendChild(row);
+    }
+  }
+
+  // ---- Collapsible Trade Copilot Floating Drawer ----
+
+  function ensureDrawer() {
+    let root = document.getElementById("pe-trade-copilot");
+    if (!root) {
+      root = document.createElement("aside");
+      root.id = "pe-trade-copilot";
+      root.className = "pe-drawer";
+      document.body.appendChild(root);
+    }
+    renderDrawer(root);
+  }
+
+  function updateDrawerSummary(lastMs) {
+    const el = document.getElementById("pe-scored-summary");
+    if (!el) return;
+    const scored = Array.from(evalCache.values()).filter((r) => r?.ok);
+    const upgrades = scored.filter((r) => r.compositePct > 0.5).length;
+    const deals = scored.filter(isDealGem).length;
+    el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}${lastMs ? ` (${lastMs} ms)` : ""}`;
+  }
+
+  function renderDrawer(root) {
+    const collapsed = Boolean(state.settings.drawerCollapsed);
+    root.classList.toggle("pe-drawer-collapsed", collapsed);
+
+    if (collapsed) {
+      root.innerHTML = `
+        <button type="button" class="pe-fab" id="peExpandDrawer" title="Open PoE Engine Trade Copilot">
+          <span class="pe-fab-dot"></span>
+          <span>PoE Engine</span>
+        </button>
+      `;
+      root.querySelector("#peExpandDrawer")?.addEventListener("click", () => updateSettings({ drawerCollapsed: false }));
+      return;
+    }
+
+    const b = state.activeBuild;
+    const buildsOptions = (state.builds || [])
+      .map((item) => `<option value="${esc(item.id)}" ${item.id === b?.id ? "selected" : ""}>${esc(item.name)} (${item.slotCount} slots)</option>`)
+      .join("");
+
+    const slotOptions = [
+      `<option value="">Auto-detect slot</option>`,
+      ...((b?.equippedSlots || []).map((s) => `<option value="${esc(s.slot)}" ${forcedSlot === s.slot ? "selected" : ""}>Force: ${esc(s.slot)}</option>`)),
+    ].join("");
+
+    const hunterListHtml = b
+      ? (state.slotRankings || []).slice(0, 8).map((s, idx) => `
+          <div class="pe-slot-row">
+            <div class="pe-slot-info">
+              <div class="pe-slot-title">
+                <span class="pe-slot-rank">#${idx + 1}</span>
+                <strong>${esc(s.slot)}</strong>
+                <span class="pe-slot-item">${esc(s.name)}</span>
+              </div>
+              <div class="pe-slot-reason">${esc(s.reason)}</div>
+            </div>
+            <button type="button" class="pe-search-btn" data-pe-hunt-slot="${esc(s.slot)}">Search ↗</button>
+          </div>
+        `).join("")
+      : `<div class="pe-empty-box">No character loaded yet. Switch to <strong>Import</strong> to paste a PoB2 code, <code>pobb.in</code>, or <code>poe.ninja</code> URL — or visit <code>poeengine.com</code> to auto-sync.</div>`;
+
+    root.innerHTML = `
+      <div class="pe-drawer-head">
+        <div class="pe-brand">
+          <span class="pe-brand-gem">◆</span>
+          <div>
+            <div class="pe-brand-title">PoE Engine Trade Copilot</div>
+            <div class="pe-brand-sub">${state.wasm ? `WASM v${esc(state.wasm.engineVersion)} · ${Number(state.wasm.templateCount).toLocaleString()} templates` : "Local Rust WASM"}</div>
+          </div>
+        </div>
+        <button type="button" class="pe-icon-btn" id="peCollapseDrawer" title="Collapse">✕</button>
+      </div>
+
+      <div class="pe-drawer-bar">
+        ${b ? `
+          <select id="peBuildSelect" class="pe-select" title="Active character">${buildsOptions}</select>
+          <div class="pe-char-meta">
+            <span>${esc(b.ascendancy || b.className || "PoE2")} Lv ${b.level || 95}</span>
+            <span>Life ${Math.round(b.stats?.life || 0).toLocaleString()} · ES ${Math.round(b.stats?.energy_shield || 0).toLocaleString()}</span>
+          </div>
+        ` : `<div class="pe-char-meta pe-warn-text">No active build loaded</div>`}
+        <div id="pe-scored-summary" class="pe-summary-line">Ready on ${esc(detectLeagueFromPath())}</div>
+      </div>
+
+      <div class="pe-controls-grid">
+        <label class="pe-field">
+          <span>Sort Page</span>
+          <select id="peSortSelect" class="pe-select">
+            <option value="none" ${currentSort === "none" ? "selected" : ""}>Trade Default</option>
+            <option value="upgrade" ${currentSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
+            <option value="value" ${currentSort === "value" ? "selected" : ""}>Best % / Divine</option>
+            <option value="dps" ${currentSort === "dps" ? "selected" : ""}>Best DPS %</option>
+            <option value="ehp" ${currentSort === "ehp" ? "selected" : ""}>Best EHP %</option>
+          </select>
+        </label>
+        <label class="pe-field">
+          <span>Focus</span>
+          <select id="peModeSelect" class="pe-select">
+            <option value="balanced" ${state.settings.mode === "balanced" ? "selected" : ""}>Balanced</option>
+            <option value="dps" ${state.settings.mode === "dps" ? "selected" : ""}>Boss DPS</option>
+            <option value="hc" ${state.settings.mode === "hc" ? "selected" : ""}>HC Survival</option>
+          </select>
+        </label>
+        <label class="pe-field pe-field-full">
+          <span>Slot Compare</span>
+          <select id="peSlotOverride" class="pe-select">${slotOptions}</select>
+        </label>
+      </div>
+
+      <div class="pe-tabs">
+        <button type="button" class="pe-tab ${activeDrawerTab === "hunter" ? "is-active" : ""}" data-pe-tab="hunter">Weakest Slots</button>
+        <button type="button" class="pe-tab ${activeDrawerTab === "import" ? "is-active" : ""}" data-pe-tab="import">Import Build</button>
+        <button type="button" class="pe-tab ${activeDrawerTab === "settings" ? "is-active" : ""}" data-pe-tab="settings">Rates & Deals</button>
+      </div>
+
+      <div class="pe-tab-body" ${activeDrawerTab === "hunter" ? "" : "hidden"}>
+        <div class="pe-budget-row">
+          <span>Max Budget:</span>
+          ${[1, 3, 5, 15, 0].map((v) => `<button type="button" class="pe-chip-btn ${hunterBudgetDiv === v ? "is-active" : ""}" data-pe-budget="${v}">${v === 0 ? "Any" : `${v} Div`}</button>`).join("")}
+        </div>
+        <div class="pe-slot-list">${hunterListHtml}</div>
+      </div>
+
+      <div class="pe-tab-body" ${activeDrawerTab === "import" ? "" : "hidden"}>
+        <textarea id="peImportInput" class="pe-textarea" rows="3" placeholder="Paste PoB2 share code, pobb.in link, or poe.ninja character URL..."></textarea>
+        <div class="pe-btn-row">
+          <button type="button" id="peImportSubmit" class="pe-primary-btn">Import Character</button>
+          <a class="pe-link-btn" href="https://poe.ninja/account" target="_blank" rel="noopener">poe.ninja ↗</a>
+        </div>
+        <div id="peImportStatus" class="pe-status-msg"></div>
+      </div>
+
+      <div class="pe-tab-body" ${activeDrawerTab === "settings" ? "" : "hidden"}>
+        <div class="pe-settings-stack">
+          <label class="pe-setting-row">
+            <span>Exalted per 1 Divine</span>
+            <input type="number" id="peExRate" class="pe-num-input" min="1" max="2000" value="${Number(state.settings.exPerDivine || 150)}" />
+          </label>
+          <label class="pe-setting-row">
+            <span>★ Deal min upgrade (%)</span>
+            <input type="number" id="peDealMinPct" class="pe-num-input" min="1" max="100" value="${Number(state.settings.liveAlertMinPct || 5)}" />
+          </label>
+          <label class="pe-setting-row">
+            <span>★ Deal max price (Div)</span>
+            <input type="number" id="peDealMaxDiv" class="pe-num-input" min="0" max="500" value="${Number(state.settings.liveAlertMaxDiv || 10)}" />
+          </label>
+          <button type="button" id="peSaveSettings" class="pe-primary-btn">Apply & Rescore Page</button>
+        </div>
+      </div>
+    `;
+
+    bindDrawerEvents(root);
+    updateDrawerSummary();
+  }
+
+  function bindDrawerEvents(root) {
+    root.querySelector("#peCollapseDrawer")?.addEventListener("click", () => updateSettings({ drawerCollapsed: true }));
+
+    root.querySelector("#peBuildSelect")?.addEventListener("change", async (e) => {
+      const resp = await chrome.runtime.sendMessage({ type: "SELECT_BUILD", id: e.target.value });
+      if (resp?.ok) {
+        state = { ...state, ...resp };
+        evalCache.clear();
+        ensureDrawer();
+        queueVisibleRows(true);
+      }
+    });
+
+    root.querySelector("#peSortSelect")?.addEventListener("change", (e) => {
+      applyRowSort(e.target.value);
+    });
+
+    root.querySelector("#peModeSelect")?.addEventListener("change", async (e) => {
+      await updateSettings({ mode: e.target.value }, true);
+    });
+
+    root.querySelector("#peSlotOverride")?.addEventListener("change", (e) => {
+      forcedSlot = e.target.value;
+      evalCache.clear();
+      queueVisibleRows(true);
+    });
+
+    root.querySelectorAll("[data-pe-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeDrawerTab = btn.getAttribute("data-pe-tab");
+        renderDrawer(root);
+      });
+    });
+
+    root.querySelectorAll("[data-pe-budget]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hunterBudgetDiv = Number(btn.getAttribute("data-pe-budget") || 0);
+        renderDrawer(root);
+      });
+    });
+
+    root.querySelectorAll("[data-pe-hunt-slot]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const slot = btn.getAttribute("data-pe-hunt-slot");
+        btn.disabled = true;
+        btn.textContent = "...";
+        try {
+          const resp = await chrome.runtime.sendMessage({
+            type: "BUILD_SLOT_SEARCH_URL",
+            slot,
+            league: detectLeagueFromPath(),
+            maxDivines: hunterBudgetDiv,
+            mode: state.settings.mode,
+          });
+          if (resp?.ok && resp.url) {
+            window.open(resp.url, "_blank", "noopener");
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Search ↗";
+        }
+      });
+    });
+
+    root.querySelector("#peImportSubmit")?.addEventListener("click", async () => {
+      const input = root.querySelector("#peImportInput")?.value || "";
+      const status = root.querySelector("#peImportStatus");
+      if (status) status.textContent = "Importing & parsing build...";
+      try {
+        const resp = await chrome.runtime.sendMessage({ type: "IMPORT_BUILD", input });
+        if (!resp?.ok) throw new Error(resp?.error || "Import failed.");
+        const refreshed = await chrome.runtime.sendMessage({ type: "GET_STATE" });
+        if (refreshed?.ok) state = { ...state, ...refreshed };
+        activeDrawerTab = "hunter";
+        evalCache.clear();
+        renderDrawer(root);
+        queueVisibleRows(true);
+      } catch (err) {
+        if (status) status.textContent = `⚠ ${err?.message || "Import failed"}`;
+      }
+    });
+
+    root.querySelector("#peSaveSettings")?.addEventListener("click", async () => {
+      const exPerDivine = Math.max(1, Number(root.querySelector("#peExRate")?.value || 150));
+      const liveAlertMinPct = Math.max(1, Number(root.querySelector("#peDealMinPct")?.value || 5));
+      const liveAlertMaxDiv = Math.max(0, Number(root.querySelector("#peDealMaxDiv")?.value || 10));
+      await updateSettings({ exPerDivine, liveAlertMinPct, liveAlertMaxDiv }, true);
+    });
+  }
+
+  async function updateSettings(patch, rescore = false) {
+    state.settings = { ...state.settings, ...patch };
+    try {
+      await chrome.runtime.sendMessage({ type: "UPDATE_SETTINGS", settings: patch });
+    } catch {}
+    ensureDrawer();
+    if (rescore) {
+      evalCache.clear();
+      queueVisibleRows(true);
+    }
+  }
+
+  // Listen for passively intercepted /api/trade2/fetch/ items from trade-intercept.js
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || event.origin !== window.location.origin) return;
+    const msg = event.data;
+    if (!msg || msg.source !== "poe-engine-trade-intercept" || msg.type !== "POE_ENGINE_TRADE_FETCH") {
+      return;
+    }
+    if (Array.isArray(msg.items)) {
+      for (const entry of msg.items) {
+        if (entry?.id) {
+          apiCache.set(entry.id, entry);
+          pendingIds.add(entry.id);
+        }
+      }
+      scheduleBatchFlush();
+    }
+  });
+
+  // Refresh if user updates build from popup or poe.ninja in another tab
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.pe_trade_builds_v1 || changes.pe_trade_active_id_v1 || changes.pe_trade_settings_v1) {
+      initState(true);
+    }
+  });
+
+  async function initState(forceRescore = false) {
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: "GET_STATE" });
+      if (resp?.ok) {
+        state = { ...state, ...resp };
+      }
+    } catch {
+      // ignore if extension is reloading
+    }
+    ensureDrawer();
+    if (forceRescore) evalCache.clear();
+    queueVisibleRows(forceRescore);
+  }
+
+  // Watch `.resultset` dynamically for new search results, pagination, and live search updates
+  const domObserver = new MutationObserver((mutations) => {
+    let sawRow = false;
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches?.(".row[data-id]") || node.querySelector?.(".row[data-id]")) {
+          sawRow = true;
+          break;
+        }
+      }
+      if (sawRow) break;
+    }
+    if (sawRow) queueVisibleRows(false);
+  });
+
+  domObserver.observe(document.body, { childList: true, subtree: true });
+  initState(false);
+})();

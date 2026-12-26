@@ -1,0 +1,333 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { instantiateWasmAccel } from "../extension/src/lib/wasm-accel.js";
+import {
+  buildProfileFromPob,
+  classifyImportInput,
+  encodeXmlToPobCode,
+  extractPobCodeFromNinjaHtml,
+} from "../extension/src/lib/pob-codec.js";
+import {
+  computeDivinePrice,
+  evaluateListingForBuild,
+  tradeApiItemToText,
+} from "../extension/src/lib/item-analyzer.js";
+import {
+  buildUpgradeSearchUrl,
+  decodeTrade2Query,
+  rankSlotsForUpgrade,
+} from "../extension/src/lib/trade-search.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const EXT_DIR = path.join(REPO_ROOT, "extension");
+
+const SAMPLE_POB_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="92" className="Mercenary" ascendClassName="Witchhunter" mainSocketGroup="1">
+    <PlayerStat stat="Life" value="2850"/>
+    <PlayerStat stat="EnergyShield" value="420"/>
+    <PlayerStat stat="Armour" value="3200"/>
+    <PlayerStat stat="Evasion" value="6400"/>
+    <PlayerStat stat="Spirit" value="120"/>
+    <PlayerStat stat="ManaRegenRecovery" value="44"/>
+    <PlayerStat stat="FullDPS" value="245000"/>
+    <PlayerStat stat="CritChance" value="34"/>
+    <PlayerStat stat="CritMultiplier" value="2.85"/>
+    <PlayerStat stat="FireResist" value="75"/>
+    <PlayerStat stat="FireResistOverCap" value="12"/>
+    <PlayerStat stat="ColdResist" value="75"/>
+    <PlayerStat stat="ColdResistOverCap" value="0"/>
+    <PlayerStat stat="LightningResist" value="75"/>
+    <PlayerStat stat="LightningResistOverCap" value="4"/>
+    <PlayerStat stat="ChaosResist" value="28"/>
+    <PlayerStat stat="Str" value="110"/>
+    <PlayerStat stat="Dex" value="160"/>
+    <PlayerStat stat="Int" value="75"/>
+    <PlayerStat stat="ReqDex" value="152"/>
+  </Build>
+  <Skills>
+    <Skill enabled="true" label="">
+      <Gem nameSpec="Galvanic Shards" enabled="true"/>
+    </Skill>
+  </Skills>
+  <Items activeItemSet="1">
+    <Item id="1">
+Item Class: Crossbows
+Rarity: Rare
+Storm Bite
+Dyad Crossbow
+--------
+Quality: +20% (augmented)
+Physical Damage: 85-175 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.65 (augmented)
+--------
+Item Level: 81
+--------
+110% increased Physical Damage
+Adds 18 to 32 Physical Damage
+12% increased Attack Speed
+    </Item>
+    <Item id="2">
+Item Class: Rings
+Rarity: Rare
+Ember Band
+Ruby Ring
+--------
++28% to Fire Resistance (implicit)
+--------
++84 to maximum Life
++34% to Cold Resistance
++30% to Lightning Resistance
++24 to Dexterity
+    </Item>
+    <Item id="3">
+Item Class: Rings
+Rarity: Rare
+Rust Coil
+Iron Ring
+--------
++24 to maximum Life
++14% to Fire Resistance
+    </Item>
+    <Item id="4">
+Item Class: Boots
+Rarity: Rare
+Worn Treads
+Lizardscale Boots
+--------
+Evasion Rating: 165
+--------
+15% increased Movement Speed
++32 to maximum Life
++18% to Fire Resistance
+    </Item>
+    <ItemSet id="1">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Ring 1" itemId="2"/>
+      <Slot name="Ring 2" itemId="3"/>
+      <Slot name="Boots" itemId="4"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>`;
+
+let sharedAccel = null;
+async function getAccel() {
+  if (!sharedAccel) {
+    const bytes = fs.readFileSync(path.join(EXT_DIR, "wasm", "poe2_accel.wasm"));
+    sharedAccel = await instantiateWasmAccel(bytes);
+  }
+  return sharedAccel;
+}
+
+test("manifest.json passes MV3, CSP, file existence, and zero-cookie privacy checks", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+  assert.equal(manifest.manifest_version, 3);
+  assert.ok(!manifest.permissions.includes("cookies"), "Extension must never request cookies permission");
+  assert.ok(!manifest.host_permissions.includes("<all_urls>"), "Extension must never request <all_urls>");
+  assert.match(manifest.content_security_policy.extension_pages, /wasm-unsafe-eval/);
+
+  // Verify every referenced file exists inside extension/
+  const filesToCheck = [
+    manifest.background.service_worker,
+    manifest.action.default_popup,
+    ...Object.values(manifest.icons),
+    ...manifest.content_scripts.flatMap((cs) => [...(cs.js || []), ...(cs.css || [])]),
+  ];
+  for (const rel of filesToCheck) {
+    assert.ok(fs.existsSync(path.join(EXT_DIR, rel)), `Missing file referenced in manifest: ${rel}`);
+  }
+
+  // Verify bundled WASM matches wasm-manifest.json SHA-256
+  const wasmBytes = fs.readFileSync(path.join(EXT_DIR, "wasm", "poe2_accel.wasm"));
+  const wasmManifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "wasm", "wasm-manifest.json"), "utf8"));
+  const actualSha = crypto.createHash("sha256").update(wasmBytes).digest("hex");
+  assert.equal(actualSha, wasmManifest.accelSha256);
+  assert.equal(wasmBytes.length, wasmManifest.accelBytes);
+});
+
+test("PoB2 share code round-trip extracts ascendancy, skills, overcap resists, attributes, and slots", async () => {
+  const code = await encodeXmlToPobCode(SAMPLE_POB_XML);
+  assert.ok(code.length > 80);
+  assert.equal(classifyImportInput(code).kind, "pobcode");
+
+  const profile = await buildProfileFromPob(code, { source: "test" });
+  assert.equal(profile.ascendancy, "Witchhunter");
+  assert.equal(profile.mainSkill, "Galvanic Shards");
+  assert.equal(profile.level, 92);
+  assert.equal(profile.stats.life, 2850);
+  assert.equal(profile.stats.total_dps, 245000);
+  assert.equal(profile.attributes.dex, 160);
+  assert.equal(profile.attributes.reqDex, 152);
+  assert.equal(profile.resistances.fireOvercap, 12);
+  assert.equal(profile.equippedSlots.length, 4);
+});
+
+test("poe2_accel.wasm picks the better ring slot, scores value/Divine, and flags build-breakers", async () => {
+  const accel = await getAccel();
+  assert.ok(accel.templateCount >= 5000);
+
+  const profile = await buildProfileFromPob(SAMPLE_POB_XML);
+
+  // Strong upgrade ring: should auto-pick Ring 2 (the weak Rust Coil) instead of Ring 1!
+  const goodRing = {
+    id: "ring_good",
+    listing: { price: { amount: 2, currency: "divine" } },
+    item: {
+      frameType: 2,
+      name: "Vortex Grip",
+      typeLine: "Prismatic Ring",
+      baseType: "Prismatic Ring",
+      ilvl: 82,
+      implicitMods: ["+10% to all Elemental Resistances"],
+      explicitMods: [
+        "+98 to maximum Life",
+        "+38% to Fire Resistance",
+        "+35% to Cold Resistance",
+        "+24% to Chaos Resistance",
+      ],
+    },
+  };
+
+  const resGood = evaluateListingForBuild(accel, goodRing, profile, { exPerDivine: 150 });
+  assert.equal(resGood.ok, true);
+  assert.equal(resGood.matchedSlot, "Ring 2");
+  assert.ok(resGood.ehpPct > 0, `Expected positive EHP gain, got ${resGood.ehpPct}`);
+  assert.ok(resGood.compositePct > 0, `Expected positive composite upgrade, got ${resGood.compositePct}`);
+  assert.ok(resGood.valuePerDivine > 0, `Expected positive value/Divine, got ${resGood.valuePerDivine}`);
+  assert.equal(resGood.buildBreakers.length, 0);
+
+  // Force swap against Ring 1 (which carries +34% Cold Res and +24 Dex): must flag Cold Res drop + Dex gem req!
+  const badRing = {
+    id: "ring_bad",
+    listing: { price: { amount: 50, currency: "exalted" } },
+    itemText: `Item Class: Rings
+Rarity: Rare
+Empty Loop
+Iron Ring
+--------
++20 to maximum Life`,
+  };
+  const resBad = evaluateListingForBuild(accel, badRing, profile, { forcedSlot: "Ring 1" });
+  assert.equal(resBad.ok, true);
+  const codes = resBad.buildBreakers.map((w) => w.code);
+  assert.ok(codes.includes("res_cold"), `Expected Cold Res drop warning, got ${codes.join(",")}`);
+  assert.ok(codes.includes("gem_req_dex"), `Expected Dex requirement warning, got ${codes.join(",")}`);
+});
+
+test("Trade2 API crossbow JSON triggers weapon-swap DPS + empty-socket rune & quality craft simulation", async () => {
+  const accel = await getAccel();
+  const profile = await buildProfileFromPob(SAMPLE_POB_XML);
+
+  const apiCrossbow = {
+    id: "xbow_craft",
+    listing: { price: { amount: 3, currency: "divine" } },
+    item: {
+      frameType: 2,
+      name: "Doom String",
+      typeLine: "Dyad Crossbow",
+      baseType: "Dyad Crossbow",
+      ilvl: 82,
+      sockets: [{ group: 0 }, { group: 0 }],
+      properties: [
+        { name: "Crossbow", values: [] },
+        { name: "Physical Damage", values: [["120-240", 1]] },
+        { name: "Critical Hit Chance", values: [["5.00%", 0]] },
+        { name: "Attacks per Second", values: [["1.75", 1]] },
+      ],
+      explicitMods: [
+        "140% increased Physical Damage",
+        "Adds 28 to 52 Physical Damage",
+        "18% increased Attack Speed",
+      ],
+      extended: {
+        mods: {
+          explicit: [
+            { tier: "P2" },
+            { tier: "P3" },
+            { tier: "S2" },
+          ],
+        },
+      },
+    },
+  };
+
+  const txt = tradeApiItemToText(apiCrossbow.item);
+  assert.match(txt, /Item Class: Crossbow/i);
+  assert.match(txt, /Sockets: S S/);
+
+  const res = evaluateListingForBuild(accel, apiCrossbow, profile, { mode: "dps" });
+  assert.equal(res.ok, true);
+  assert.equal(res.matchedSlot, "Weapon 1");
+  assert.equal(res.weaponPreview.active, true);
+  assert.ok(res.dpsPct > 15, `Expected substantial weapon DPS upgrade, got ${res.dpsPct}%`);
+  assert.ok(res.craftPotential, "Expected craft potential for 0% quality + 2 empty sockets");
+  assert.ok(
+    res.craftPotential.gainOverListed > 5,
+    `Expected >5% real WASM craft potential gain from 20%Q + 2x Greater Iron Rune, got ${res.craftPotential.gainOverListed}%`
+  );
+  assert.ok(
+    res.craftPotential.notes.some((n) => /20% Quality/i.test(n)),
+    `Expected 20% Quality note, got ${res.craftPotential.notes.join(", ")}`
+  );
+  assert.ok(
+    res.craftPotential.notes.some((n) => /Iron Rune/i.test(n)),
+    `Expected Iron Rune note, got ${res.craftPotential.notes.join(", ")}`
+  );
+  assert.ok(
+    res.craftPotential.notes.some((n) => /open prefix/i.test(n)),
+    `Expected open prefix note, got ${res.craftPotential.notes.join(", ")}`
+  );
+});
+
+test("Weakest-slot ranker and native PoE2 /trade2 B64Gzip weighted search URL work end-to-end", async () => {
+  const accel = await getAccel();
+  const profile = await buildProfileFromPob(SAMPLE_POB_XML);
+
+  const ranked = rankSlotsForUpgrade(accel, profile);
+  assert.equal(ranked.length, 4);
+
+  const boots = ranked.find((r) => r.slot === "Boots");
+  const ring2 = ranked.find((r) => r.slot === "Ring 2");
+  const ring1 = ranked.find((r) => r.slot === "Ring 1");
+  assert.ok(boots && ring2 && ring1);
+  assert.ok(ring2.headroom > ring1.headroom, "Weak 2-mod Ring 2 should have higher headroom than strong Ring 1");
+  assert.ok(boots.headroom > ring1.headroom, "15% MS Boots should have higher headroom than strong Ring 1");
+
+  const search = await buildUpgradeSearchUrl(boots, profile, {
+    league: "Forbidden Rites",
+    maxDivines: 5,
+    mode: "balanced",
+  });
+  assert.match(search.url, /^https:\/\/www\.pathofexile\.com\/trade2\/search\/poe2\/Forbidden%20Rites\//);
+
+  const decoded = await decodeTrade2Query(search.slug);
+  assert.equal(decoded.filters.type_filters.filters.category.option, "armour.boots");
+  assert.equal(decoded.filters.trade_filters.filters.price.option, "divine");
+  assert.equal(decoded.filters.trade_filters.filters.price.max, 5);
+  assert.ok(decoded.stats.some((g) => g.type === "weight" && g.filters.length >= 2));
+});
+
+test("Import input classifier, currency math, and poe.ninja HTML extractor behave cleanly", () => {
+  assert.deepEqual(classifyImportInput("https://pobb.in/AbCd_1234"), {
+    kind: "pobbin",
+    id: "AbCd_1234",
+    url: "https://pobb.in/AbCd_1234",
+  });
+  const ninja = classifyImportInput("https://poe.ninja/poe2/builds/standard/character/Exile123/MySpark");
+  assert.equal(ninja.kind, "poeninja");
+  assert.equal(ninja.character, "MySpark");
+
+  const hit = extractPobCodeFromNinjaHtml(`<a href="https://pobb.in/XyZ98765">PoB</a>`);
+  assert.deepEqual(hit, { kind: "pobbin", id: "XyZ98765" });
+
+  const exPrice = computeDivinePrice(75, "exalted", 150);
+  assert.equal(exPrice.divineValue, 0.5);
+  assert.equal(exPrice.label, "75 Ex");
+});

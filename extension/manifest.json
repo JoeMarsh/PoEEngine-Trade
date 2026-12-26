@@ -1,0 +1,96 @@
+{
+  "manifest_version": 3,
+  "name": "PoE Engine Trade Copilot (PoE2)",
+  "short_name": "PoE Engine Trade",
+  "version": "0.1.0",
+  "description": "Instant local Rust WASM upgrade scores, build-breaker warnings, rune craft previews, and weakest-slot weighted searches on Path of Exile 2 Trade.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "PoE Engine Trade Copilot",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://www.pathofexile.com/trade2/*",
+    "https://poe.ninja/*",
+    "https://pobb.in/*",
+    "https://poeengine.com/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.pathofexile.com/trade2/*"
+      ],
+      "js": [
+        "src/trade-intercept.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.pathofexile.com/trade2/*"
+      ],
+      "js": [
+        "src/content-trade.js"
+      ],
+      "css": [
+        "src/styles.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://poe.ninja/*"
+      ],
+      "js": [
+        "src/content-poeninja.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://poeengine.com/*",
+        "https://www.poeengine.com/*"
+      ],
+      "js": [
+        "src/content-poeengine.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/*.png",
+        "wasm/wasm-manifest.json"
+      ],
+      "matches": [
+        "https://www.pathofexile.com/*",
+        "https://poe.ninja/*",
+        "https://poeengine.com/*",
+        "https://www.poeengine.com/*"
+      ]
+    }
+  ]
+}

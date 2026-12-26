@@ -1,0 +1,662 @@
+// Trade2 listing normalization, build-breaker checks, open-socket/rune craft simulation,
+// and Divine-value upgrade ranking powered by poe2_accel.wasm.
+
+import {
+  computeWeaponSwapPreview,
+  inferCandidateSlots,
+  normalizeTradeItemText,
+} from "./wasm-accel.js";
+
+const FRAME_TYPE_RARITY = {
+  0: "Normal",
+  1: "Magic",
+  2: "Rare",
+  3: "Unique",
+  4: "Gem",
+  5: "Currency",
+  9: "Unique", // Relic / Foil
+};
+
+export const DEFAULT_CURRENCY_RATES = Object.freeze({
+  divine: 1,
+  exalted: 1 / 150,
+  chaos: 1 / 45,
+  annul: 1 / 30,
+  regal: 1 / 300,
+  alch: 1 / 400,
+  vaals: 1 / 200,
+  vaal: 1 / 200,
+  mirror: 750,
+});
+
+const CURRENCY_SHORT_LABEL = {
+  divine: "Div",
+  exalted: "Ex",
+  chaos: "Chaos",
+  annul: "Annul",
+  regal: "Regal",
+  alch: "Alch",
+  vaal: "Vaal",
+  mirror: "Mirror",
+};
+
+const SCORE_MODES = {
+  balanced: { dpsWeight: 0.65, ehpWeight: 0.35, label: "Balanced" },
+  dps: { dpsWeight: 0.85, ehpWeight: 0.15, label: "Boss DPS" },
+  hc: { dpsWeight: 0.35, ehpWeight: 0.65, label: "HC Survival" },
+};
+
+function decodeBase64Utf8(b64) {
+  try {
+    const clean = String(b64 || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
+function cleanModLine(line) {
+  return String(line || "")
+    .replace(/\[([^|\]]+)\|([^\]]+)\]/g, "$2")
+    .replace(/\[([^\]]+)\]/g, "$1")
+    .trim();
+}
+
+function formatApiProp(prop) {
+  if (!prop || !prop.name) return "";
+  const rawName = cleanModLine(prop.name);
+  const vals = Array.isArray(prop.values) ? prop.values : [];
+  if (!vals.length) return rawName;
+  if (rawName.includes("{0}")) {
+    return rawName.replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)]?.[0] ?? ""));
+  }
+  const joined = vals.map((v) => String(v?.[0] ?? "")).filter(Boolean).join(", ");
+  return joined ? `${rawName}: ${joined}` : rawName;
+}
+
+/**
+ * Convert a raw `/api/trade2/fetch/` `item` JSON object into clean PoE2 clipboard text
+ * suitable for `poe2_accel.wasm`.
+ */
+export function tradeApiItemToText(apiItem) {
+  if (!apiItem || typeof apiItem !== "object") return "";
+
+  // If GGG included the exact encoded clipboard text, prefer it directly!
+  if (apiItem.extended?.text && typeof apiItem.extended.text === "string") {
+    const decoded = decodeBase64Utf8(apiItem.extended.text);
+    if (decoded && decoded.length > 15) {
+      return normalizeTradeItemText(decoded);
+    }
+  }
+
+  const lines = [];
+  const rarity = FRAME_TYPE_RARITY[apiItem.frameType] || (apiItem.rarity ? String(apiItem.rarity) : "Rare");
+
+  // Infer Item Class from PoE2 category/typeLine/baseType when available
+  const itemClass = inferItemClassFromApi(apiItem);
+  if (itemClass) lines.push(`Item Class: ${itemClass}`);
+  lines.push(`Rarity: ${rarity}`);
+  if (apiItem.name) lines.push(cleanModLine(apiItem.name));
+  if (apiItem.typeLine) lines.push(cleanModLine(apiItem.typeLine));
+  else if (apiItem.baseType) lines.push(cleanModLine(apiItem.baseType));
+
+  if (Array.isArray(apiItem.properties) && apiItem.properties.length) {
+    lines.push("--------");
+    for (const p of apiItem.properties) {
+      const formatted = formatApiProp(p);
+      if (formatted) lines.push(formatted);
+    }
+  }
+
+  if (Array.isArray(apiItem.requirements) && apiItem.requirements.length) {
+    lines.push("--------");
+    lines.push("Requirements:");
+    for (const r of apiItem.requirements) {
+      const formatted = formatApiProp(r);
+      if (formatted) lines.push(formatted);
+    }
+  }
+
+  if (Array.isArray(apiItem.sockets) && apiItem.sockets.length) {
+    lines.push("--------");
+    lines.push(`Sockets: ${apiItem.sockets.map(() => "S").join(" ")}`);
+  }
+
+  if (Number.isFinite(Number(apiItem.ilvl)) && Number(apiItem.ilvl) > 0) {
+    lines.push("--------");
+    lines.push(`Item Level: ${apiItem.ilvl}`);
+  }
+
+  const modSections = [
+    [apiItem.enchantMods, "(enchant)"],
+    [apiItem.runeMods, "(rune)"],
+    [apiItem.implicitMods, "(implicit)"],
+    [apiItem.fracturedMods, "(fractured)"],
+    [apiItem.explicitMods, ""],
+    [apiItem.desecratedMods, "(desecrated)"],
+    [apiItem.craftedMods, "(crafted)"],
+  ];
+
+  for (const [arr, tag] of modSections) {
+    if (!Array.isArray(arr) || !arr.length) continue;
+    lines.push("--------");
+    for (const m of arr) {
+      const cleaned = cleanModLine(m);
+      if (!cleaned) continue;
+      lines.push(tag && !cleaned.endsWith(tag) ? `${cleaned} ${tag}` : cleaned);
+    }
+  }
+
+  if (apiItem.corrupted) {
+    lines.push("--------");
+    lines.push("Corrupted");
+  }
+  if (apiItem.duplicated) {
+    lines.push("--------");
+    lines.push("Mirrored");
+  }
+
+  return normalizeTradeItemText(lines.join("\n"));
+}
+
+function inferItemClassFromApi(apiItem) {
+  // First property on PoE2 Trade items is often the weapon/item class with empty values
+  const firstProp = Array.isArray(apiItem.properties) ? apiItem.properties[0] : null;
+  if (firstProp && (!firstProp.values || !firstProp.values.length) && firstProp.name) {
+    const clean = cleanModLine(firstProp.name);
+    if (clean.length < 32 && !/:/g.test(clean)) return clean;
+  }
+
+  const base = `${apiItem.baseType || ""} ${apiItem.typeLine || ""}`.toLowerCase();
+  if (/\bring\b/.test(base)) return "Rings";
+  if (/\bamulet\b/.test(base)) return "Amulets";
+  if (/\bbelt\b|\bsash\b/.test(base)) return "Belts";
+  if (/\bquiver\b/.test(base)) return "Quivers";
+  if (/\bfocus\b/.test(base)) return "Foci";
+  if (/\bbuckler\b/.test(base)) return "Bucklers";
+  if (/\bshield\b/.test(base)) return "Shields";
+  if (/\bquarterstaff\b/.test(base)) return "Quarterstaves";
+  if (/\bcrossbow\b/.test(base)) return "Crossbows";
+  if (/\bbow\b/.test(base)) return "Bows";
+  if (/\bwand\b/.test(base)) return "Wands";
+  if (/\bsceptre\b/.test(base)) return "Sceptres";
+  if (/\bstaff\b/.test(base)) return "Staves";
+  if (/\bspear\b/.test(base)) return "Spears";
+  if (/\bflail\b/.test(base)) return "Flails";
+  if (/\btalisman\b/.test(base)) return "Talismans";
+  if (/\bboots\b|\bgreaves\b|\bslippers\b|\bsandals\b|\bshoes\b/.test(base)) return "Boots";
+  if (/\bgloves\b|\bgauntlets\b|\bmitts\b|\bbracers\b|\bwraps\b/.test(base)) return "Gloves";
+  if (/\bhelm\b|\bhelmet\b|\bcrown\b|\bhood\b|\bmask\b|\bcirclet\b|\bcap\b|\btiara\b|\bvisage\b/.test(base)) return "Helmets";
+  if (/\barmour\b|\bplate\b|\brobe\b|\bvest\b|\bcoat\b|\bcuirass\b|\bbrigandine\b|\bregalia\b|\bvestments\b|\bdoublet\b|\bmail\b|\bhauberk\b|\bjerkin\b|\bgarb\b|\braiment\b|\btunic\b|\bmantle\b/.test(base)) return "Body Armours";
+  return "";
+}
+
+/**
+ * Normalize a currency price into Divine equivalents using configurable rates.
+ */
+export function computeDivinePrice(amount, currency, exPerDivine = 150) {
+  const num = Number(amount);
+  const cur = String(currency || "").trim().toLowerCase();
+  if (!Number.isFinite(num) || num <= 0 || !cur) {
+    return { amount: 0, currency: cur, label: "", divineValue: 0 };
+  }
+  const exRate = Math.max(1, Number(exPerDivine) || 150);
+  const rates = {
+    ...DEFAULT_CURRENCY_RATES,
+    exalted: 1 / exRate,
+    ex: 1 / exRate,
+    div: 1,
+  };
+  const mult = rates[cur] ?? 0;
+  const divineValue = mult > 0 ? num * mult : 0;
+  const shortCur = CURRENCY_SHORT_LABEL[cur] || cur;
+  const amtText = Number.isInteger(num) ? String(num) : num.toFixed(1);
+  return {
+    amount: num,
+    currency: cur,
+    label: `${amtText} ${shortCur}`,
+    divineValue,
+  };
+}
+
+/**
+ * Extract structured metadata (price, empty sockets, quality, open prefixes/suffixes, corrupted)
+ * from a `/api/trade2/fetch/` entry or DOM fallback metadata.
+ */
+export function extractListingMeta(entry, exPerDivine = 150) {
+  const apiItem = entry?.item || null;
+  const priceObj = entry?.listing?.price || entry?.price || null;
+  const price = priceObj
+    ? computeDivinePrice(priceObj.amount, priceObj.currency, exPerDivine)
+    : { amount: 0, currency: "", label: "", divineValue: 0 };
+
+  let socketsTotal = 0;
+  let socketsFilled = 0;
+  let quality = 0;
+  let corrupted = Boolean(apiItem?.corrupted);
+  let mirrored = Boolean(apiItem?.duplicated);
+  let openPrefixes = null;
+  let openSuffixes = null;
+
+  if (apiItem) {
+    socketsTotal = Array.isArray(apiItem.sockets) ? apiItem.sockets.length : 0;
+    socketsFilled = Array.isArray(apiItem.runeMods) ? apiItem.runeMods.length : 0;
+
+    if (Array.isArray(apiItem.properties)) {
+      const qProp = apiItem.properties.find((p) => /^Quality/i.test(String(p?.name || "")));
+      if (qProp?.values?.[0]?.[0]) {
+        const m = /(\d+)/.exec(String(qProp.values[0][0]));
+        if (m) quality = Number(m[1]);
+      }
+    }
+
+    // Read exact prefix/suffix tiers from PoE2 Trade extended mod metadata if available
+    const extExplicit = apiItem.extended?.mods?.explicit;
+    const isRare = apiItem.frameType === 2;
+    if (isRare && Array.isArray(extExplicit) && extExplicit.length > 0) {
+      let prefixes = 0;
+      let suffixes = 0;
+      for (const m of extExplicit) {
+        const tier = String(m?.tier || "").trim().toUpperCase();
+        if (tier.startsWith("P")) prefixes++;
+        else if (tier.startsWith("S")) suffixes++;
+      }
+      if (prefixes + suffixes > 0) {
+        openPrefixes = Math.max(0, 3 - prefixes);
+        openSuffixes = Math.max(0, 3 - suffixes);
+      }
+    }
+  }
+
+  return {
+    price,
+    socketsTotal,
+    socketsFilled,
+    emptySockets: Math.max(0, socketsTotal - socketsFilled),
+    quality,
+    corrupted,
+    mirrored,
+    openPrefixes,
+    openSuffixes,
+  };
+}
+
+function sumAttributeMod(parsedItem, statName) {
+  if (!parsedItem || !Array.isArray(parsedItem.mods)) return 0;
+  let total = 0;
+  for (const m of parsedItem.mods) {
+    if (m.type !== "BASE") continue;
+    if (m.stat === statName || m.stat === "AllAttributes") {
+      total += Number(m.value || 0);
+    }
+  }
+  return total;
+}
+
+/**
+ * Detect build-breaking regressions (resistance drops below cap, missing attributes, Spirit loss, level req).
+ */
+export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile) {
+  const warnings = [];
+  const res = buildProfile?.resistances || {
+    fire: buildProfile?.stats?.fire_res ?? 75,
+    cold: buildProfile?.stats?.cold_res ?? 75,
+    lightning: buildProfile?.stats?.lightning_res ?? 75,
+    chaos: buildProfile?.rawStats?.chaos_res ?? 0,
+    fireOvercap: 0,
+    coldOvercap: 0,
+    lightningOvercap: 0,
+    chaosOvercap: 0,
+  };
+
+  const eleChecks = [
+    ["Fire", Number(evalRes?.d_fire_res || 0), res.fire, res.fireOvercap || 0],
+    ["Cold", Number(evalRes?.d_cold_res || 0), res.cold, res.coldOvercap || 0],
+    ["Lightning", Number(evalRes?.d_lightning_res || 0), res.lightning, res.lightningOvercap || 0],
+  ];
+
+  for (const [elem, delta, curRes, overcap] of eleChecks) {
+    if (delta < 0) {
+      const effectiveTotal = curRes + overcap + delta;
+      if (effectiveTotal < 75) {
+        warnings.push({
+          severity: effectiveTotal < 65 ? "high" : "medium",
+          code: `res_${elem.toLowerCase()}`,
+          label: `${elem} Res → ${Math.round(effectiveTotal)}%`,
+          detail: `Loses ${Math.abs(Math.round(delta))}% ${elem} Resistance (drops below 75% cap).`,
+        });
+      }
+    }
+  }
+
+  const dChaos = Number(evalRes?.d_chaos_res || 0);
+  if (dChaos <= -15) {
+    const nextChaos = Math.round((res.chaos || 0) + (res.chaosOvercap || 0) + dChaos);
+    warnings.push({
+      severity: nextChaos < 25 ? "medium" : "low",
+      code: "res_chaos",
+      label: `Chaos Res ${Math.round(dChaos)}%`,
+      detail: `Drops Chaos Resistance by ${Math.abs(Math.round(dChaos))}% (to ~${nextChaos}%).`,
+    });
+  }
+
+  const dSpirit = Number(evalRes?.d_spirit || 0);
+  if (dSpirit < 0) {
+    warnings.push({
+      severity: "high",
+      code: "spirit_loss",
+      label: `Spirit ${Math.round(dSpirit)}`,
+      detail: `Loses ${Math.abs(Math.round(dSpirit))} Spirit — may disable active Spirit gems/buffs.`,
+    });
+  }
+
+  // Attribute requirement & lost attribute checks
+  const attrs = buildProfile?.attributes || {};
+  const req = candParsed?.requirements || {};
+  const attrList = [
+    ["Str", "Str", Number(req.str || 0), attrs.str, attrs.reqStr],
+    ["Dex", "Dex", Number(req.dex || 0), attrs.dex, attrs.reqDex],
+    ["Int", "Int", Number(req.int || 0), attrs.int, attrs.reqInt],
+  ];
+
+  for (const [label, statKey, itemReq, curVal, buildReq] of attrList) {
+    const oldAttr = sumAttributeMod(oldParsed, statKey);
+    const newAttr = sumAttributeMod(candParsed, statKey);
+    const delta = newAttr - oldAttr;
+
+    if (curVal !== null && curVal !== undefined && Number.isFinite(curVal)) {
+      const nextVal = curVal + delta;
+      if (itemReq > 0 && nextVal < itemReq) {
+        warnings.push({
+          severity: "high",
+          code: `req_${label.toLowerCase()}`,
+          label: `Needs ${itemReq} ${label} (have ${Math.round(nextVal)})`,
+          detail: `Cannot equip without +${Math.ceil(itemReq - nextVal)} more ${label}.`,
+        });
+      } else if (delta < 0 && buildReq && nextVal < buildReq) {
+        warnings.push({
+          severity: "high",
+          code: `gem_req_${label.toLowerCase()}`,
+          label: `${Math.round(delta)} ${label} (below build req ${buildReq})`,
+          detail: `Losing ${Math.abs(Math.round(delta))} ${label} drops you below your build's ${buildReq} ${label} requirement.`,
+        });
+      }
+    }
+  }
+
+  const charLvl = Number(buildProfile?.level || 0);
+  if (charLvl > 0 && Number(req.level || 0) > charLvl) {
+    warnings.push({
+      severity: "high",
+      code: "req_level",
+      label: `Req Lv ${req.level} (> Lv ${charLvl})`,
+      detail: `Requires character level ${req.level} (your character is level ${charLvl}).`,
+    });
+  }
+
+  return warnings;
+}
+
+/**
+ * Explain cleanly why an item needs exact PoB2 verification when `needs_oracle` or `has_unrecognized` is set.
+ */
+export function explainExactCheckReasons(evalRes, candParsed) {
+  const reasons = [];
+  const unrec = Array.isArray(evalRes?.unrecognized_lines)
+    ? evalRes.unrecognized_lines
+    : (Array.isArray(candParsed?.unrecognized_lines) ? candParsed.unrecognized_lines : []);
+  if (evalRes?.has_unrecognized || unrec.length) {
+    reasons.push(`${unrec.length || 1} unrecognized mod${unrec.length === 1 ? "" : "s"} excluded from fast estimate`);
+  }
+  const lines = (candParsed?.matched_lines || []).map((m) => String(m.line || "").toLowerCase());
+  if (lines.some((l) => /level of all .* skills/.test(l))) {
+    reasons.push("+Skill Levels (needs full PoB2 gem scaling)");
+  }
+  if (lines.some((l) => /adds \d+ to \d+ .* damage to attacks/.test(l)) && !candParsed?.weapon_data) {
+    reasons.push("Flat added attack damage (depends on base skill weapon scaling)");
+  }
+  if (lines.some((l) => /converted to|gain .* as extra/.test(l))) {
+    reasons.push("Damage conversion / gain-as-extra scaling");
+  }
+  if (candParsed?.rarity === "UNIQUE" && evalRes?.needs_oracle && !reasons.length) {
+    reasons.push("Unique modifier interaction");
+  }
+  if (!reasons.length && evalRes?.needs_oracle) {
+    reasons.push("Complex modifier interaction — verify in full PoB2");
+  }
+  return reasons;
+}
+
+function computeCompositeScore(netDpsPct, netEhpPct, mode = "balanced") {
+  const cfg = SCORE_MODES[mode] || SCORE_MODES.balanced;
+  return Number((netDpsPct * cfg.dpsWeight + netEhpPct * cfg.ehpWeight).toFixed(2));
+}
+
+function buildCraftedVariantText(baseText, candParsed, meta, buildProfile) {
+  const notes = [];
+  let text = String(baseText || "");
+  const isWeapon = Boolean(candParsed?.weapon_data);
+  const isArmour = Boolean(candParsed?.armour_data);
+  const emptySockets = Math.max(
+    meta.emptySockets || 0,
+    Math.max(0, Number(candParsed?.sockets || 0) - (candParsed?.runes?.length || 0))
+  );
+  const curQuality = Math.max(meta.quality || 0, Number(candParsed?.quality || 0));
+
+  if ((isWeapon || isArmour) && curQuality < 20) {
+    if (/^Quality:/im.test(text)) {
+      text = text.replace(/^Quality:.*$/im, "Quality: +20% (augmented)");
+    } else {
+      text = text.replace(/^(Rarity:[^\n]*\n[^\n]*(?:\n[^\n]*)?)/i, "$1\n--------\nQuality: +20% (augmented)");
+    }
+    notes.push("20% Quality");
+  }
+
+  if (emptySockets > 0) {
+    const addedLines = [];
+    if (isWeapon) {
+      const wd = candParsed.weapon_data;
+      const isPhysHeavy = Number(wd.phys_dps || 0) >= Number(wd.ele_dps || 0) * 0.65;
+      if (isPhysHeavy) {
+        for (let i = 0; i < emptySockets; i++) {
+          addedLines.push("18% increased Physical Damage (rune)");
+        }
+        notes.push(`${emptySockets}× Greater Iron Rune`);
+      } else {
+        for (let i = 0; i < emptySockets; i++) {
+          addedLines.push("Adds 1 to 20 Lightning Damage (rune)");
+        }
+        notes.push(`${emptySockets}× Storm Rune`);
+      }
+    } else if (isArmour) {
+      const res = buildProfile?.resistances || {};
+      const lowestEle = [
+        ["Fire", (res.fire ?? 75) + (res.fireOvercap ?? 0)],
+        ["Cold", (res.cold ?? 75) + (res.coldOvercap ?? 0)],
+        ["Lightning", (res.lightning ?? 75) + (res.lightningOvercap ?? 0)],
+      ].sort((a, b) => a[1] - b[1])[0];
+
+      if (lowestEle && lowestEle[1] < 85) {
+        for (let i = 0; i < emptySockets; i++) {
+          addedLines.push(`+12% to ${lowestEle[0]} Resistance (rune)`);
+        }
+        notes.push(`${emptySockets}× ${lowestEle[0]} Res Rune`);
+      } else {
+        for (let i = 0; i < emptySockets; i++) {
+          addedLines.push("20% increased Armour, Evasion and Energy Shield (rune)");
+        }
+        notes.push(`${emptySockets}× Iron Rune`);
+      }
+    }
+    if (addedLines.length) {
+      text = `${text}\n--------\n${addedLines.join("\n")}`;
+    }
+  }
+
+  return { text, notes };
+}
+
+/**
+ * Evaluate a single trade listing against a user's build profile using `poe2_accel.wasm`.
+ */
+export function evaluateListingForBuild(accel, listing, buildProfile, options = {}) {
+  const mode = options.mode || "balanced";
+  const exPerDivine = Number(options.exPerDivine || 150);
+  const forcedSlot = options.forcedSlot || "";
+
+  const rawText = listing.itemText
+    ? normalizeTradeItemText(listing.itemText)
+    : tradeApiItemToText(listing.item);
+
+  if (!rawText) {
+    return { ok: false, error: "Could not extract item text." };
+  }
+
+  const meta = extractListingMeta(listing, exPerDivine);
+  const candParsed = accel.parseItem(rawText);
+
+  const equippedSlots = Array.isArray(buildProfile?.equippedSlots) ? buildProfile.equippedSlots : [];
+  const candidateSlots = forcedSlot
+    ? equippedSlots.filter((s) => s.slot === forcedSlot).map((s) => s.slot)
+    : inferCandidateSlots(candParsed, equippedSlots);
+
+  const slotsToTest = candidateSlots.length ? candidateSlots : [""];
+  const baseStats = buildProfile?.stats || {};
+  const isAttack = Number(baseStats.is_attack ?? 1) !== 0;
+
+  let bestResult = null;
+
+  for (const slotName of slotsToTest) {
+    const equipped = slotName ? equippedSlots.find((s) => s.slot === slotName) : null;
+    const oldText = equipped?.raw || "";
+    const oldParsed = oldText ? accel.parseItem(oldText) : null;
+
+    const evalRes = accel.evaluateUpgrade({
+      ...baseStats,
+      candidate_item: rawText,
+      old_item: oldText,
+    });
+
+    const weaponPreview = computeWeaponSwapPreview(evalRes, oldParsed, isAttack);
+    const netDpsPct = weaponPreview.active
+      ? Number(weaponPreview.combinedDpsPct.toFixed(2))
+      : Number(Number(evalRes.dps_pct_change || 0).toFixed(2));
+    const netEhpPct = Number(Number(evalRes.ehp_pct_change || 0).toFixed(2));
+    const compositePct = computeCompositeScore(netDpsPct, netEhpPct, mode);
+
+    const buildBreakers = detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile);
+
+    // Light penalty for ranking when comparing Ring 1 vs Ring 2 so we prefer the ring that doesn't break caps
+    const breakerPenalty = buildBreakers.reduce(
+      (acc, w) => acc + (w.severity === "high" ? 3.5 : 1.0),
+      0
+    );
+    const slotRankScore = compositePct - breakerPenalty;
+
+    if (!bestResult || slotRankScore > bestResult._slotRankScore) {
+      bestResult = {
+        _slotRankScore: slotRankScore,
+        slotName,
+        equipped,
+        oldText,
+        oldParsed,
+        evalRes,
+        weaponPreview,
+        netDpsPct,
+        netEhpPct,
+        compositePct,
+        buildBreakers,
+      };
+    }
+  }
+
+  // Optional craft / socket / quality potential simulation (runs in < 1 ms!)
+  let craftPotential = null;
+  if (!meta.corrupted && !meta.mirrored && !candParsed.corrupted && !candParsed.mirrored) {
+    const openAffixNotes = [];
+    if (meta.openPrefixes > 0) openAffixNotes.push(`${meta.openPrefixes} open prefix${meta.openPrefixes > 1 ? "es" : ""}`);
+    if (meta.openSuffixes > 0) openAffixNotes.push(`${meta.openSuffixes} open suffix${meta.openSuffixes > 1 ? "es" : ""}`);
+
+    const crafted = buildCraftedVariantText(rawText, candParsed, meta, buildProfile);
+    if (crafted.notes.length > 0) {
+      const simEval = accel.evaluateUpgrade({
+        ...baseStats,
+        candidate_item: crafted.text,
+        old_item: bestResult.oldText,
+      });
+      const simWeapon = computeWeaponSwapPreview(simEval, bestResult.oldParsed, isAttack);
+      const simDpsPct = simWeapon.active
+        ? Number(simWeapon.combinedDpsPct.toFixed(2))
+        : Number(Number(simEval.dps_pct_change || 0).toFixed(2));
+      const simEhpPct = Number(Number(simEval.ehp_pct_change || 0).toFixed(2));
+      const simComposite = computeCompositeScore(simDpsPct, simEhpPct, mode);
+      const gainOverListed = Number((simComposite - bestResult.compositePct).toFixed(2));
+
+      if (gainOverListed >= 0.8 || openAffixNotes.length > 0) {
+        craftPotential = {
+          compositePct: simComposite,
+          dpsPct: simDpsPct,
+          ehpPct: simEhpPct,
+          gainOverListed,
+          notes: [...crafted.notes, ...openAffixNotes],
+        };
+      }
+    } else if (openAffixNotes.length > 0) {
+      craftPotential = {
+        compositePct: bestResult.compositePct,
+        dpsPct: bestResult.netDpsPct,
+        ehpPct: bestResult.netEhpPct,
+        gainOverListed: 0,
+        notes: openAffixNotes,
+      };
+    }
+  }
+
+  const divineValue = meta.price.divineValue;
+  const valuePerDivine =
+    divineValue > 0 && bestResult.compositePct > 0
+      ? Number((bestResult.compositePct / divineValue).toFixed(2))
+      : null;
+
+  const needsExactPob = Boolean(bestResult.evalRes.needs_oracle || bestResult.evalRes.has_unrecognized);
+  const exactReasons = needsExactPob ? explainExactCheckReasons(bestResult.evalRes, candParsed) : [];
+
+  return {
+    ok: true,
+    id: listing.id || "",
+    itemText: rawText,
+    itemName: candParsed.name || candParsed.base_name || "Item",
+    baseName: candParsed.base_name || "",
+    rarity: candParsed.rarity || "RARE",
+    matchedSlot: bestResult.slotName,
+    oldItemName: bestResult.equipped?.name || "",
+    oldItemBase: bestResult.equipped?.base || "",
+    dpsPct: bestResult.netDpsPct,
+    ehpPct: bestResult.netEhpPct,
+    compositePct: bestResult.compositePct,
+    valuePerDivine,
+    price: meta.price,
+    deltas: {
+      life: Math.round(Number(bestResult.evalRes.d_life_flat || 0)),
+      es: Math.round(Number(bestResult.evalRes.d_es_flat || 0)),
+      armour: Math.round(Number(bestResult.evalRes.d_armour_flat || 0)),
+      evasion: Math.round(Number(bestResult.evalRes.d_evasion_flat || 0)),
+      spirit: Math.round(Number(bestResult.evalRes.d_spirit || 0)),
+      manaRegen: Number(Number(bestResult.evalRes.d_mana_regen || 0).toFixed(1)),
+      fireRes: Math.round(Number(bestResult.evalRes.d_fire_res || 0)),
+      coldRes: Math.round(Number(bestResult.evalRes.d_cold_res || 0)),
+      lightningRes: Math.round(Number(bestResult.evalRes.d_lightning_res || 0)),
+      chaosRes: Math.round(Number(bestResult.evalRes.d_chaos_res || 0)),
+    },
+    weaponPreview: bestResult.weaponPreview,
+    buildBreakers: bestResult.buildBreakers,
+    craftPotential,
+    needsExactPob,
+    exactReasons,
+    unrecognizedLines: bestResult.evalRes.unrecognized_lines || [],
+    elapsedMs: bestResult.evalRes.elapsedMs,
+  };
+}
