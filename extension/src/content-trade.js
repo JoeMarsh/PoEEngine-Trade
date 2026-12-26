@@ -446,32 +446,7 @@
     root.classList.toggle("pe-drawer-collapsed", collapsed);
 
     if (collapsed) {
-      const exRate = Math.max(1, Number(state.settings.exPerDivine || 150));
-    const charLvl = Number(b?.level || 0);
-    const isLevelingChar = charLvl > 0 && charLvl <= 60;
-    const budgetPresets = isLevelingChar
-      ? [
-          { div: 5 / exRate, label: "5 Ex" },
-          { div: 20 / exRate, label: "20 Ex" },
-          { div: 1, label: "1 Div" },
-          { div: 0, label: "Any" },
-        ]
-      : [
-          { div: 1, label: "1 Div" },
-          { div: 3, label: "3 Div" },
-          { div: 5, label: "5 Div" },
-          { div: 15, label: "15 Div" },
-          { div: 0, label: "Any" },
-        ];
-    const effectiveBudgetDiv = hunterBudgetDiv === null
-      ? (isLevelingChar ? 5 / exRate : 5)
-      : hunterBudgetDiv;
-
-    const levelFilterRow = charLvl > 0 && charLvl < 90
-      ? `<label class="pe-level-toggle"><input type="checkbox" id="peEnforceMaxLevel" ${enforceMaxLevel ? "checked" : ""} /><span>Cap search to my level (≤ Lv ${charLvl})</span></label>`
-      : "";
-
-    root.innerHTML = `
+      root.innerHTML = `
         <button type="button" class="pe-fab" id="peExpandDrawer" title="Open PoE Engine Trade Copilot">
           <span class="pe-fab-dot"></span>
           <span>PoE Engine</span>
