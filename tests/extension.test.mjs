@@ -443,3 +443,57 @@ test("PoE2 Trade extended.text glossary brackets ([Physical], [Fire|Fire]) parse
   assert.ok(res.dpsPct > 50, `Expected strong positive DPS upgrade over 10% Felled Greatclub, got ${res.dpsPct}%`);
   assert.equal(res.unrecognizedLines.length, 0, `Expected 0 unrecognized lines, got ${JSON.stringify(res.unrecognizedLines)}`);
 });
+
+test("PoE2 1.0 /api/trade2/fetch object modLine ({ description, flags }) and Strength requirement parse with 0 unparsed lines", async () => {
+  const accel = await getAccel();
+  const lvl10Profile = await buildProfileFromPob(
+    SAMPLE_POB_XML
+      .replace('level="92"', 'level="10"')
+      .replace("Dyad Crossbow", "Oak Greathammer")
+      .replace("Item Class: Crossbows", "Item Class: Two Hand Maces")
+      .replace("110% increased Physical Damage", "40% increased Physical Damage")
+      .replace("Adds 18 to 32 Physical Damage", "")
+      .replace("12% increased Attack Speed", "")
+  );
+
+  // Exact PoE2 1.0 /api/trade2/fetch structure observed on Hate Crusher
+  const hateCrusher = {
+    id: "hate_crusher_live_shape",
+    listing: { price: { amount: 1, currency: "exalted" } },
+    item: {
+      frameType: 2,
+      rarity: "Rare",
+      name: "Hate Crusher",
+      typeLine: "Oak Greathammer",
+      baseType: "Oak Greathammer",
+      ilvl: 6,
+      properties: [
+        { name: "[Two Hand Mace]", values: [] },
+        { name: "Physical Damage", values: [["24-42", 1]] },
+        { name: "Lightning Damage", values: [["1-8", 5]] },
+        { name: "Critical Hit Chance", values: [["5.55%", 1]] },
+        { name: "Attacks per Second", values: [["1.11", 1]] },
+      ],
+      requirements: [
+        { name: "Strength", values: [["11", 0]] },
+      ],
+      implicitMods: [
+        { description: "Causes 39% increased [Stun|Stun Buildup]", flags: {} },
+      ],
+      explicitMods: [
+        { description: "40% increased [Physical] Damage", flags: {} },
+        { description: "Adds 3 to 5 [Physical] Damage", flags: {} },
+        { description: "Adds 1 to 8 [Lightning] Damage", flags: {} },
+        { description: "6% increased Attack Speed", flags: {} },
+        { description: "11% increased [Critical|Critical Hit Chance]", flags: {} },
+      ],
+    },
+  };
+
+  const res = evaluateListingForBuild(accel, hateCrusher, lvl10Profile);
+  assert.equal(res.ok, true);
+  assert.equal(res.weaponPreview.active, true);
+  assert.equal(res.unrecognizedLines.length, 0, `Expected 0 unrecognized lines, got ${JSON.stringify(res.unrecognizedLines)}`);
+  assert.ok(res.weaponPreview.candDps > 40, `Expected ~41.6 DPS for Hate Crusher, got ${res.weaponPreview.candDps}`);
+  assert.ok(res.dpsPct > 15, `Expected clear positive DPS upgrade over plain 40% Oak Greathammer, got ${res.dpsPct}%`);
+});

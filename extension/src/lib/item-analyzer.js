@@ -58,16 +58,38 @@ function decodeBase64Utf8(b64) {
   }
 }
 
-function cleanModLine(line) {
-  return String(line || "")
+function extractModText(entry) {
+  if (entry === null || entry === undefined) return "";
+  if (typeof entry === "string") return entry;
+  if (typeof entry === "object") {
+    if (typeof entry.description === "string") return entry.description;
+    if (typeof entry.text === "string") return entry.text;
+    if (typeof entry.line === "string") return entry.line;
+    if (typeof entry.name === "string") return entry.name;
+  }
+  return "";
+}
+
+function cleanModLine(entry) {
+  return extractModText(entry)
     .replace(/\[([^|\]]+)\|([^\]]+)\]/g, "$2")
     .replace(/\[([^\]]+)\]/g, "$1")
     .trim();
 }
 
-function formatApiProp(prop) {
+function normalizeRequirementName(rawName) {
+  const low = rawName.toLowerCase();
+  if (low === "strength") return "Str";
+  if (low === "dexterity") return "Dex";
+  if (low === "intelligence") return "Int";
+  if (low === "level") return "Level";
+  return rawName;
+}
+
+function formatApiProp(prop, isRequirement = false) {
   if (!prop || !prop.name) return "";
-  const rawName = cleanModLine(prop.name);
+  let rawName = cleanModLine(prop.name);
+  if (isRequirement) rawName = normalizeRequirementName(rawName);
   const vals = Array.isArray(prop.values) ? prop.values : [];
   if (!vals.length) return rawName;
   if (rawName.includes("{0}")) {
@@ -115,7 +137,7 @@ export function tradeApiItemToText(apiItem) {
     lines.push("--------");
     lines.push("Requirements:");
     for (const r of apiItem.requirements) {
-      const formatted = formatApiProp(r);
+      const formatted = formatApiProp(r, true);
       if (formatted) lines.push(formatted);
     }
   }
@@ -140,21 +162,34 @@ export function tradeApiItemToText(apiItem) {
     [apiItem.craftedMods, "(crafted)"],
   ];
 
-  for (const [arr, tag] of modSections) {
+  for (const [arr, defaultTag] of modSections) {
     if (!Array.isArray(arr) || !arr.length) continue;
     lines.push("--------");
     for (const m of arr) {
       const cleaned = cleanModLine(m);
       if (!cleaned) continue;
+      let tag = defaultTag;
+      if (!tag && m && typeof m === "object" && m.flags && typeof m.flags === "object") {
+        if (m.flags.fractured) tag = "(fractured)";
+        else if (m.flags.desecrated) tag = "(desecrated)";
+        else if (m.flags.crafted) tag = "(crafted)";
+      }
       lines.push(tag && !cleaned.endsWith(tag) ? `${cleaned} ${tag}` : cleaned);
     }
   }
 
-  if (apiItem.corrupted) {
+  if (apiItem.doubleCorrupted) {
+    lines.push("--------");
+    lines.push("Twice Corrupted");
+  } else if (apiItem.corrupted) {
     lines.push("--------");
     lines.push("Corrupted");
   }
-  if (apiItem.duplicated) {
+  if (apiItem.sanctified) {
+    lines.push("--------");
+    lines.push("Sanctified");
+  }
+  if (apiItem.mirrored || apiItem.duplicated) {
     lines.push("--------");
     lines.push("Mirrored");
   }
@@ -236,8 +271,8 @@ export function extractListingMeta(entry, exPerDivine = 150) {
   let socketsTotal = 0;
   let socketsFilled = 0;
   let quality = 0;
-  let corrupted = Boolean(apiItem?.corrupted);
-  let mirrored = Boolean(apiItem?.duplicated);
+  let corrupted = Boolean(apiItem?.corrupted || apiItem?.doubleCorrupted);
+  let mirrored = Boolean(apiItem?.mirrored || apiItem?.duplicated);
   let openPrefixes = null;
   let openSuffixes = null;
 
@@ -249,8 +284,9 @@ export function extractListingMeta(entry, exPerDivine = 150) {
     // Prefer exact socketedItems.length when present; also detect merged duplicate rune magnitudes cleanly.
     let inferredRuneSlots = runeLines.length;
     if (socketsTotal >= 2 && runeLines.length === 1 && socketedCount === 0) {
-      const mPhys = /(\d+)% increased Physical Damage/i.exec(String(runeLines[0] || ""));
-      const mRes = /\+(\d+)% to (?:Fire|Cold|Lightning|Chaos) Resistance/i.exec(String(runeLines[0] || ""));
+      const firstRune = cleanModLine(runeLines[0]);
+      const mPhys = /(\d+)% increased Physical Damage/i.exec(firstRune);
+      const mRes = /\+(\d+)% to (?:Fire|Cold|Lightning|Chaos) Resistance/i.exec(firstRune);
       if ((mPhys && Number(mPhys[1]) >= 28) || (mRes && Number(mRes[1]) >= 22)) {
         inferredRuneSlots = Math.min(socketsTotal, 2);
       }
