@@ -343,6 +343,7 @@
         ${res.craftPotential ? `<div class="pe-detail-line pe-craft-line">✨ Craft potential: <strong>${fmtSignedPct(res.craftPotential.compositePct)}</strong> (${esc(res.craftPotential.notes.join(" + "))})</div>` : ""}
         ${(res.buildBreakers || []).length ? `<ul class="pe-breaker-list">${res.buildBreakers.map((w) => `<li>⚠ ${esc(w.detail)}</li>`).join("")}</ul>` : ""}
         ${res.needsExactPob ? `<div class="pe-detail-line pe-exact-line">⚡ ${esc((res.exactReasons || []).join(" · "))}</div>` : ""}
+        ${(res.unrecognizedLines || []).length ? `<div class="pe-detail-line pe-unrec-line">Unparsed: ${res.unrecognizedLines.slice(0, 5).map((u) => `<code>${esc(u)}</code>`).join(" · ")}</div>` : ""}
         <div class="pe-detail-actions">
           <button type="button" class="pe-mini-btn" data-pe-copy>Copy Item for PoB2</button>
           <a class="pe-mini-btn pe-mini-gold" href="${esc(buildVerifyUrl(res.itemText))}" target="_blank" rel="noopener">Verify Exact on PoE Engine ↗</a>

@@ -388,3 +388,58 @@ test("Leveling character search caps max level, scales floors, and respects alre
     `Expected 0 socket/quality craft gain on 20%Q + 2 filled runes maul, got ${JSON.stringify(evalFilled.craftPotential)}`
   );
 });
+
+test("PoE2 Trade extended.text glossary brackets ([Physical], [Fire|Fire]) parse cleanly into real weapon DPS", async () => {
+  const accel = await getAccel();
+  const lvl10Profile = await buildProfileFromPob(
+    SAMPLE_POB_XML
+      .replace('level="92"', 'level="10"')
+      .replace("Physical Damage: 85-175 (augmented)", "Physical Damage: 14-20")
+      .replace("Dyad Crossbow", "Felled Greatclub")
+      .replace("Item Class: Crossbows", "Item Class: Two Hand Maces")
+      .replace("110% increased Physical Damage", "10% increased Physical Damage")
+      .replace("Adds 18 to 32 Physical Damage", "")
+      .replace("12% increased Attack Speed", "")
+  );
+
+  // Exact PoE2 /api/trade2/fetch extended.text format with glossary brackets & bare class property
+  const rawExtendedText = [
+    "Item Class: Two Hand Maces",
+    "Rarity: Rare",
+    "Demon Crack",
+    "Felled Greatclub",
+    "--------",
+    "[Two Hand Mace]",
+    "Physical Damage: 17-24 (augmented)",
+    "Elemental Damage: 3-7 (augmented), 1-6 (augmented)",
+    "Critical Hit Chance: 5.80% (augmented)",
+    "Attacks per Second: 1.20",
+    "--------",
+    "Item Level: 14",
+    "--------",
+    "58% increased [Physical] Damage",
+    "Adds 3 to 7 [Fire|Fire] Damage",
+    "Adds 1 to 6 [Lightning] Damage",
+    "16% increased [Critical|Critical Hit Chance]",
+  ].join("\n");
+
+  const apiListing = {
+    id: "demon_crack_test",
+    listing: { price: { amount: 1, currency: "exalted" } },
+    item: {
+      frameType: 2,
+      name: "Demon Crack",
+      typeLine: "Felled Greatclub",
+      extended: {
+        text: Buffer.from(rawExtendedText, "utf8").toString("base64"),
+      },
+    },
+  };
+
+  const res = evaluateListingForBuild(accel, apiListing, lvl10Profile);
+  assert.equal(res.ok, true);
+  assert.equal(res.weaponPreview.active, true);
+  assert.ok(res.weaponPreview.candDps > 30, `Expected >30 DPS after stripping glossary brackets, got ${res.weaponPreview.candDps}`);
+  assert.ok(res.dpsPct > 50, `Expected strong positive DPS upgrade over 10% Felled Greatclub, got ${res.dpsPct}%`);
+  assert.equal(res.unrecognizedLines.length, 0, `Expected 0 unrecognized lines, got ${JSON.stringify(res.unrecognizedLines)}`);
+});

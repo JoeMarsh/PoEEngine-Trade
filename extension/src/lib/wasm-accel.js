@@ -37,8 +37,10 @@ const TRADE_CLASS_HEADERS = new Set([
 ]);
 
 const TRADE_TIER_LINE_RE = /^[PS]\d+(?:\s*\+\s*[PS]\d+)*$/i;
+const TRADE_TIER_INLINE_PREFIX_RE = /^(?:[PS]\d+(?:\s*\+\s*[PS]\d+)*)\s+(?=\S)/i;
 const TRADE_PRICE_LINE_RE = /^~(?:b\/o|price)\b/i;
 const TRADE_DPS_FOOTER_RE = /^DPS:\s*[\d,.]+(?:\s+(?:Physical|Elemental|Chaos)\s+DPS:\s*[\d,.]+)*/i;
+const TRADE_SUM_LINE_RE = /^Sum:\s*[\d.,+-]+$/i;
 
 export const SLOT_ORDER = [
   "Weapon 1", "Weapon 2", "Weapon 1 Swap", "Weapon 2 Swap",
@@ -95,30 +97,61 @@ function sanitizeItemText(text) {
   return String(text ?? "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
 }
 
+function stripPoe2GlossaryMarkup(line) {
+  return String(line ?? "")
+    .replace(/\[([^|\]]+)\|([^\]]+)\]/g, "$2")
+    .replace(/\[([^\]]+)\]/g, "$1")
+    .replace(TRADE_TIER_INLINE_PREFIX_RE, "")
+    .replace(/\s*\(explicit\)\s*$/i, "")
+    .trim();
+}
+
 /**
- * Clean PoE2 Trade drag-select noise (`P4 + P5`, `S3`, `~b/o 1 exalted`, `DPS: 491.4 ...`,
- * and bare item-class headers like `Crossbow`) without stripping real item modifier lines.
+ * Clean PoE2 Trade item text & glossary markup (`[Physical]`, `[Fire|Fire]`, `P4 + P5`,
+ * `S3`, `~b/o 1 exalted`, `Sum: 87`, `DPS: 491.4 ...`, and bare item-class lines)
+ * without stripping real item modifier lines.
  */
 export function normalizeTradeItemText(rawText) {
   const cleaned = sanitizeItemText(rawText).replace(/\r\n?/g, "\n");
-  const rawLines = cleaned.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const rawLines = cleaned
+    .split("\n")
+    .map((l) => stripPoe2GlossaryMarkup(l))
+    .filter((l) => l.length > 0);
   if (!rawLines.length) return "";
 
   const hasExplicitHeader = rawLines.some(
     (l) => /^Item Class:/i.test(l) || /^Rarity:/i.test(l) || l === "--------"
   );
+  const hasItemClassLine = rawLines.some((l) => /^Item Class:/i.test(l));
 
   const out = [];
   let classLineInserted = false;
+  let seenSeparator = false;
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
+    if (line === "--------") {
+      seenSeparator = true;
+      out.push(line);
+      continue;
+    }
     if (TRADE_TIER_LINE_RE.test(line)) continue;
     if (TRADE_PRICE_LINE_RE.test(line)) continue;
     if (TRADE_DPS_FOOTER_RE.test(line)) continue;
+    if (TRADE_SUM_LINE_RE.test(line)) continue;
+
+    const low = line.toLowerCase();
+    // Skip bare weapon/item-class lines after the first separator (e.g. "Two Hand Mace")
+    // that GGG puts in properties[] / extended.text so PoB2 never flags them as unrecognized mods.
+    if (seenSeparator && TRADE_CLASS_HEADERS.has(low)) {
+      if (!hasItemClassLine && !classLineInserted) {
+        out.unshift(`Item Class: ${line}`);
+        classLineInserted = true;
+      }
+      continue;
+    }
 
     if (!hasExplicitHeader && !classLineInserted && i >= 1 && i <= 2) {
-      const low = line.toLowerCase();
       if (TRADE_CLASS_HEADERS.has(low)) {
         out.unshift(`Item Class: ${line}`);
         classLineInserted = true;

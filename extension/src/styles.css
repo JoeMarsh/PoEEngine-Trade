@@ -178,6 +178,8 @@
 
 .pe-craft-line { color: #fde047; }
 .pe-exact-line { color: #fcd34d; }
+.pe-unrec-line { color: #a9a194; font-size: 11px; }
+.pe-unrec-line code { background: rgba(255,255,255,.07); padding: 1px 4px; border-radius: 3px; color: #e2d9c8; }
 
 .pe-breaker-list {
   margin: 0;
