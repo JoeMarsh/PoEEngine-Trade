@@ -46,6 +46,38 @@
   let forcedSlot = "";
   let currentSort = "none";
   let activeDrawerTab = "hunter"; // hunter | import | settings
+  let contextDead = false;
+
+  function markContextInvalidated() {
+    if (contextDead) return;
+    contextDead = true;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    try {
+      domObserver?.disconnect();
+    } catch {}
+    const el = document.getElementById("pe-scored-summary");
+    if (el) el.textContent = "Extension updated - refresh this tab (F5)";
+  }
+
+  async function safeSendMessage(payload) {
+    if (contextDead || !chrome?.runtime?.id) {
+      markContextInvalidated();
+      return { ok: false, contextInvalidated: true, error: "Extension updated - refresh this tab (F5)." };
+    }
+    try {
+      return await chrome.runtime.sendMessage(payload);
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (/Extension context invalidated/i.test(msg)) {
+        markContextInvalidated();
+        return { ok: false, contextInvalidated: true, error: "Extension updated - refresh this tab (F5)." };
+      }
+      return { ok: false, error: msg || "Extension communication failed." };
+    }
+  }
 
   const CURRENCY_OPTIONS = [
     ["any", "Any (no cap)"],
@@ -242,33 +274,29 @@
 
     if (!listings.length) return;
 
-    try {
-      const resp = await chrome.runtime.sendMessage({
-        type: "EVAL_ITEMS_BATCH",
-        listings,
-        mode: state.settings.mode,
-        combatSimTier: state.settings.combatSimTier || "auto",
-        exPerDivine: state.settings.exPerDivine,
-        chaosPerDivine: state.settings.chaosPerDivine,
-        forcedSlot,
-      });
+    const resp = await safeSendMessage({
+      type: "EVAL_ITEMS_BATCH",
+      listings,
+      mode: state.settings.mode,
+      combatSimTier: state.settings.combatSimTier || "auto",
+      exPerDivine: state.settings.exPerDivine,
+      chaosPerDivine: state.settings.chaosPerDivine,
+      forcedSlot,
+    });
 
-      if (resp?.ok && resp.results) {
-        for (const [id, res] of Object.entries(resp.results)) {
-          evalCache.set(id, res);
-          const row = rowById.get(id);
-          if (row) renderRowBadge(row, res);
-        }
-        updateDrawerSummary(resp.totalMs, resp.simMs, resp.simTier);
-        if (currentSort !== "none") {
-          applyRowSort(currentSort);
-        }
+    if (resp?.ok && resp.results) {
+      for (const [id, res] of Object.entries(resp.results)) {
+        evalCache.set(id, res);
+        const row = rowById.get(id);
+        if (row) renderRowBadge(row, res);
       }
-    } catch {
-      // service worker waking or reloading
+      updateDrawerSummary(resp.totalMs, resp.simMs, resp.simTier);
+      if (currentSort !== "none") {
+        applyRowSort(currentSort);
+      }
     }
 
-    if (pendingIds.size) {
+    if (pendingIds.size && !contextDead) {
       scheduleBatchFlush();
     }
   }
@@ -840,7 +868,7 @@
     root.querySelector("#peCollapseDrawer")?.addEventListener("click", () => updateSettings({ drawerCollapsed: true }));
 
     root.querySelector("#peBuildSelect")?.addEventListener("change", async (e) => {
-      const resp = await chrome.runtime.sendMessage({ type: "SELECT_BUILD", id: e.target.value });
+      const resp = await safeSendMessage({ type: "SELECT_BUILD", id: e.target.value });
       if (resp?.ok) {
         state = { ...state, ...resp };
         evalCache.clear();
@@ -879,7 +907,7 @@
       btn.disabled = true;
       btn.textContent = "…";
       try {
-        const resp = await chrome.runtime.sendMessage({ type: "REFRESH_ACTIVE_BUILD" });
+        const resp = await safeSendMessage({ type: "REFRESH_ACTIVE_BUILD" });
         if (resp?.ok) {
           await initState(true);
         } else {
@@ -939,7 +967,7 @@
         btn.disabled = true;
         btn.textContent = "...";
         try {
-          const resp = await chrome.runtime.sendMessage({
+          const resp = await safeSendMessage({
             type: "BUILD_SLOT_SEARCH_URL",
             slot,
             league: detectLeagueFromPath(),
@@ -950,6 +978,9 @@
           });
           if (resp?.ok && resp.url) {
             window.open(resp.url, "_blank", "noopener");
+          } else if (resp?.error) {
+            const el = document.getElementById("pe-scored-summary");
+            if (el) el.textContent = `⚠ ${resp.error}`;
           }
         } finally {
           btn.disabled = false;
@@ -963,9 +994,9 @@
       const status = root.querySelector("#peImportStatus");
       if (status) status.textContent = "Importing & parsing build...";
       try {
-        const resp = await chrome.runtime.sendMessage({ type: "IMPORT_BUILD", input });
+        const resp = await safeSendMessage({ type: "IMPORT_BUILD", input });
         if (!resp?.ok) throw new Error(resp?.error || "Import failed.");
-        const refreshed = await chrome.runtime.sendMessage({ type: "GET_STATE" });
+        const refreshed = await safeSendMessage({ type: "GET_STATE" });
         if (refreshed?.ok) state = { ...state, ...refreshed };
         activeDrawerTab = "hunter";
         evalCache.clear();
@@ -991,11 +1022,9 @@
 
   async function updateSettings(patch, rescore = false) {
     state.settings = { ...state.settings, ...patch };
-    try {
-      await chrome.runtime.sendMessage({ type: "UPDATE_SETTINGS", settings: patch });
-    } catch {}
+    await safeSendMessage({ type: "UPDATE_SETTINGS", settings: patch });
     ensureDrawer();
-    if (rescore) {
+    if (rescore && !contextDead) {
       evalCache.clear();
       queueVisibleRows(true);
     }
@@ -1020,23 +1049,22 @@
   });
 
   // Refresh if user updates build from popup or poe.ninja in another tab
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local") return;
-    if (changes.pe_trade_builds_v1 || changes.pe_trade_active_id_v1 || changes.pe_trade_settings_v1) {
-      initState(true);
-    }
-  });
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (contextDead || area !== "local") return;
+      if (changes.pe_trade_builds_v1 || changes.pe_trade_active_id_v1 || changes.pe_trade_settings_v1) {
+        initState(true);
+      }
+    });
+  } catch {}
 
   async function initState(forceRescore = false) {
-    try {
-      const resp = await chrome.runtime.sendMessage({ type: "GET_STATE" });
-      if (resp?.ok) {
-        state = { ...state, ...resp };
-      }
-    } catch {
-      // ignore if extension is reloading
+    const resp = await safeSendMessage({ type: "GET_STATE" });
+    if (resp?.ok) {
+      state = { ...state, ...resp };
     }
     ensureDrawer();
+    if (contextDead) return;
     if (forceRescore) evalCache.clear();
     queueVisibleRows(forceRescore);
   }

@@ -89,6 +89,9 @@
       btn.disabled = true;
       btn.textContent = "Syncing character...";
       try {
+        if (!chrome?.runtime?.id) {
+          throw new Error("Extension updated - refresh this tab (F5)");
+        }
         const input = findPobCodeInPage();
         const resp = await chrome.runtime.sendMessage({
           type: "IMPORT_BUILD",
