@@ -255,12 +255,72 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
   return ranked;
 }
 
+export const TRADE2_CURRENCIES = Object.freeze([
+  { id: "relative", label: "Exalted Eq." },
+  { id: "exalted", label: "Exalted" },
+  { id: "divine", label: "Divine" },
+  { id: "chaos", label: "Chaos" },
+  { id: "alch", label: "Alch" },
+  { id: "regal", label: "Regal" },
+  { id: "vaal", label: "Vaal" },
+  { id: "annul", label: "Annul" },
+  { id: "aug", label: "Aug" },
+  { id: "transmute", label: "Transmute" },
+]);
+
+function buildPriceFilter(options) {
+  // Support explicit `{ maxPrice, priceCurrency }` (e.g. 5 Exalted, 2 Chaos, 3 Regal, 10 Exalted Eq.)
+  // while keeping backward compatibility with `maxDivines`.
+  const exPerDiv = Math.max(1, Number(options.exPerDivine) || 150);
+  const explicitAmount = Number(options.maxPrice || 0);
+  const explicitCurrency = String(options.priceCurrency || "").trim().toLowerCase();
+
+  if (explicitAmount > 0 && explicitCurrency && explicitCurrency !== "any") {
+    const price = { max: explicitAmount };
+    if (explicitCurrency !== "relative") {
+      price.option = explicitCurrency;
+    }
+    const labelMap = {
+      relative: "Ex Eq.",
+      exalted: "Ex",
+      divine: "Div",
+      chaos: "Chaos",
+      alch: "Alch",
+      regal: "Regal",
+      vaal: "Vaal",
+      annul: "Annul",
+      aug: "Aug",
+      transmute: "Transmute",
+    };
+    return {
+      filter: { disabled: false, filters: { price } },
+      label: `≤ ${explicitAmount} ${labelMap[explicitCurrency] || explicitCurrency}`,
+    };
+  }
+
+  const maxDivines = Number(options.maxDivines || 0);
+  if (maxDivines > 0) {
+    if (maxDivines >= 1) {
+      return {
+        filter: { disabled: false, filters: { price: { option: "divine", max: maxDivines } } },
+        label: `≤ ${maxDivines} Div`,
+      };
+    }
+    const exAmt = Math.max(1, Math.round(maxDivines * exPerDiv));
+    return {
+      filter: { disabled: false, filters: { price: { option: "exalted", max: exAmt } } },
+      label: `≤ ${exAmt} Ex`,
+    };
+  }
+  return { filter: null, label: "" };
+}
+
 /**
- * Build a native PoE2 `/trade2` weighted-sum search URL tailored to a specific slot & Divine budget.
+ * Build a native PoE2 `/trade2` weighted-sum search URL tailored to a specific slot & currency budget.
  */
 export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}) {
   const league = String(options.league || DEFAULT_POE2_LEAGUES[0]).trim() || "Standard";
-  const maxDivines = Number(options.maxDivines || 0);
+  const priceSpec = buildPriceFilter(options);
   const mode = options.mode || "balanced";
   const charLevel = Number(buildProfile?.level || 0);
   const enforceMaxLevel = options.enforceMaxLevel !== false;
@@ -291,21 +351,14 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
         filters: { lvl: { max: maxLevel } },
       };
     }
-    if (maxDivines > 0) {
-      query.filters.trade_filters = {
-        disabled: false,
-        filters: {
-          price: maxDivines >= 1
-            ? { option: "divine", max: maxDivines }
-            : { option: "exalted", max: Math.max(1, Math.round(maxDivines * (Number(options.exPerDivine) || 150))) },
-        },
-      };
+    if (priceSpec.filter) {
+      query.filters.trade_filters = priceSpec.filter;
     }
     const slug = await encodeTrade2Query(query);
     return {
       url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
       slug,
-      summary: `Unique: ${slotInfo.name}${maxLevel > 0 ? ` (≤ Lv ${maxLevel})` : ""}${maxDivines > 0 ? ` (≤ ${maxDivines >= 1 ? `${maxDivines} Div` : `${Math.max(1, Math.round(maxDivines * (Number(options.exPerDivine) || 150)))} Ex`})` : ""}`,
+      summary: `Unique: ${slotInfo.name}${maxLevel > 0 ? ` (≤ Lv ${maxLevel})` : ""}${priceSpec.label ? ` (${priceSpec.label})` : ""}`,
       query,
     };
   }
@@ -326,16 +379,8 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     };
   }
 
-  const exPerDiv = Math.max(1, Number(options.exPerDivine) || 150);
-  if (maxDivines > 0) {
-    filters.trade_filters = {
-      disabled: false,
-      filters: {
-        price: maxDivines >= 1
-          ? { option: "divine", max: maxDivines }
-          : { option: "exalted", max: Math.max(1, Math.round(maxDivines * exPerDiv)) },
-      },
-    };
+  if (priceSpec.filter) {
+    filters.trade_filters = priceSpec.filter;
   }
 
   const andFilters = [];
@@ -453,12 +498,8 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     });
   }
 
-  if (maxDivines > 0) {
-    summaryParts.push(
-      maxDivines >= 1
-        ? `≤ ${maxDivines} Div`
-        : `≤ ${Math.max(1, Math.round(maxDivines * exPerDiv))} Ex`
-    );
+  if (priceSpec.label) {
+    summaryParts.push(priceSpec.label);
   }
 
   const query = {

@@ -22,10 +22,12 @@ export const DEFAULT_CURRENCY_RATES = Object.freeze({
   exalted: 1 / 150,
   chaos: 1 / 45,
   annul: 1 / 30,
+  chance: 1 / 120,
+  vaal: 1 / 200,
   regal: 1 / 300,
   alch: 1 / 400,
-  vaals: 1 / 200,
-  vaal: 1 / 200,
+  aug: 1 / 1500,
+  transmute: 1 / 2000,
   mirror: 750,
 });
 
@@ -34,11 +36,16 @@ const CURRENCY_SHORT_LABEL = {
   exalted: "Ex",
   chaos: "Chaos",
   annul: "Annul",
+  chance: "Chance",
   regal: "Regal",
   alch: "Alch",
   vaal: "Vaal",
+  aug: "Aug",
+  transmute: "Transmute",
   mirror: "Mirror",
 };
+
+const COSMETIC_MOD_RE = /^\d+% increased Light Radius$/i;
 
 const SCORE_MODES = {
   balanced: { dpsWeight: 0.65, ehpWeight: 0.35, label: "Balanced" },
@@ -232,27 +239,39 @@ function inferItemClassFromApi(apiItem) {
 /**
  * Normalize a currency price into Divine equivalents using configurable rates.
  */
-export function computeDivinePrice(amount, currency, exPerDivine = 150) {
+export function computeDivinePrice(amount, currency, rateOverrides = 150) {
   const num = Number(amount);
   const cur = String(currency || "").trim().toLowerCase();
   if (!Number.isFinite(num) || num <= 0 || !cur) {
-    return { amount: 0, currency: cur, label: "", divineValue: 0 };
+    return { amount: 0, currency: cur, label: "", shortCurrency: "", divineValue: 0 };
   }
-  const exRate = Math.max(1, Number(exPerDivine) || 150);
+  const exRate = Math.max(
+    1,
+    typeof rateOverrides === "object"
+      ? Number(rateOverrides?.exPerDivine || 150)
+      : Number(rateOverrides || 150)
+  );
+  const chaosRate = Math.max(
+    1,
+    typeof rateOverrides === "object" ? Number(rateOverrides?.chaosPerDivine || 45) : 45
+  );
   const rates = {
     ...DEFAULT_CURRENCY_RATES,
     exalted: 1 / exRate,
     ex: 1 / exRate,
+    chaos: 1 / chaosRate,
     div: 1,
+    vaals: DEFAULT_CURRENCY_RATES.vaal,
   };
   const mult = rates[cur] ?? 0;
   const divineValue = mult > 0 ? num * mult : 0;
-  const shortCur = CURRENCY_SHORT_LABEL[cur] || cur;
+  const shortCurrency = CURRENCY_SHORT_LABEL[cur] || cur;
   const amtText = Number.isInteger(num) ? String(num) : num.toFixed(1);
   return {
     amount: num,
     currency: cur,
-    label: `${amtText} ${shortCur}`,
+    shortCurrency,
+    label: `${amtText} ${shortCurrency}`,
     divineValue,
   };
 }
@@ -261,12 +280,12 @@ export function computeDivinePrice(amount, currency, exPerDivine = 150) {
  * Extract structured metadata (price, empty sockets, quality, open prefixes/suffixes, corrupted)
  * from a `/api/trade2/fetch/` entry or DOM fallback metadata.
  */
-export function extractListingMeta(entry, exPerDivine = 150) {
+export function extractListingMeta(entry, rateOverrides = 150) {
   const apiItem = entry?.item || null;
   const priceObj = entry?.listing?.price || entry?.price || null;
   const price = priceObj
-    ? computeDivinePrice(priceObj.amount, priceObj.currency, exPerDivine)
-    : { amount: 0, currency: "", label: "", divineValue: 0 };
+    ? computeDivinePrice(priceObj.amount, priceObj.currency, rateOverrides)
+    : { amount: 0, currency: "", shortCurrency: "", label: "", divineValue: 0 };
 
   let socketsTotal = 0;
   let socketsFilled = 0;
@@ -551,7 +570,10 @@ function buildCraftedVariantText(baseText, candParsed, meta, buildProfile) {
  */
 export function evaluateListingForBuild(accel, listing, buildProfile, options = {}) {
   const mode = options.mode || "balanced";
-  const exPerDivine = Number(options.exPerDivine || 150);
+  const rateOverrides = {
+    exPerDivine: Number(options.exPerDivine || 150),
+    chaosPerDivine: Number(options.chaosPerDivine || 45),
+  };
   const forcedSlot = options.forcedSlot || "";
 
   const rawText = listing.itemText
@@ -562,7 +584,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     return { ok: false, error: "Could not extract item text." };
   }
 
-  const meta = extractListingMeta(listing, exPerDivine);
+  const meta = extractListingMeta(listing, rateOverrides);
   const candParsed = accel.parseItem(rawText);
 
   const equippedSlots = Array.isArray(buildProfile?.equippedSlots) ? buildProfile.equippedSlots : [];
@@ -668,8 +690,28 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
       ? Number((bestResult.compositePct / divineValue).toFixed(2))
       : null;
 
-  const needsExactPob = Boolean(bestResult.evalRes.needs_oracle || bestResult.evalRes.has_unrecognized);
-  const exactReasons = needsExactPob ? explainExactCheckReasons(bestResult.evalRes, candParsed) : [];
+  // Format a readable value chip (e.g. "+14.3% / Ex" for Exalted items, "+12.4% / Div" for Div items)
+  let valueLabel = "";
+  if (bestResult.compositePct > 0 && meta.price.amount > 0) {
+    if (meta.price.currency === "divine" || divineValue >= 0.5) {
+      valueLabel = `+${(bestResult.compositePct / divineValue).toFixed(1)}% / Div`;
+    } else if (meta.price.shortCurrency) {
+      valueLabel = `+${(bestResult.compositePct / meta.price.amount).toFixed(1)}% / ${meta.price.shortCurrency}`;
+    }
+  }
+
+  const rawUnrec = Array.isArray(bestResult.evalRes.unrecognized_lines) && bestResult.evalRes.unrecognized_lines.length
+    ? bestResult.evalRes.unrecognized_lines
+    : (Array.isArray(candParsed.unrecognized_lines) ? candParsed.unrecognized_lines : []);
+  const meaningfulUnrec = rawUnrec.filter((line) => !COSMETIC_MOD_RE.test(String(line || "").trim()));
+  const hasRealUnrec = meaningfulUnrec.length > 0;
+  const needsExactPob = Boolean(bestResult.evalRes.needs_oracle || hasRealUnrec);
+  const exactReasons = needsExactPob
+    ? explainExactCheckReasons(
+        { ...bestResult.evalRes, has_unrecognized: hasRealUnrec, unrecognized_lines: meaningfulUnrec },
+        { ...candParsed, unrecognized_lines: meaningfulUnrec }
+      )
+    : [];
 
   return {
     ok: true,
@@ -685,6 +727,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     ehpPct: bestResult.netEhpPct,
     compositePct: bestResult.compositePct,
     valuePerDivine,
+    valueLabel,
     price: meta.price,
     deltas: {
       life: Math.round(Number(bestResult.evalRes.d_life_flat || 0)),
@@ -703,7 +746,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     craftPotential,
     needsExactPob,
     exactReasons,
-    unrecognizedLines: bestResult.evalRes.unrecognized_lines || [],
+    unrecognizedLines: meaningfulUnrec,
     elapsedMs: bestResult.evalRes.elapsedMs,
   };
 }

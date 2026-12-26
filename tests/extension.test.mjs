@@ -496,4 +496,39 @@ test("PoE2 1.0 /api/trade2/fetch object modLine ({ description, flags }) and Str
   assert.equal(res.unrecognizedLines.length, 0, `Expected 0 unrecognized lines, got ${JSON.stringify(res.unrecognizedLines)}`);
   assert.ok(res.weaponPreview.candDps > 40, `Expected ~41.6 DPS for Hate Crusher, got ${res.weaponPreview.candDps}`);
   assert.ok(res.dpsPct > 15, `Expected clear positive DPS upgrade over plain 40% Oak Greathammer, got ${res.dpsPct}%`);
+  assert.match(res.valueLabel, /% \/ Ex$/, `Expected human-readable % / Ex badge for 1 Exalted item, got "${res.valueLabel}"`);
+
+  // Multi-currency Trade2 search options (Alch, Regal, Chaos, Exalted Eq. relative)
+  const boots = rankSlotsForUpgrade(accel, lvl10Profile).find((r) => r.slot === "Boots");
+  const alchSearch = await buildUpgradeSearchUrl(boots, lvl10Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 2,
+    priceCurrency: "alch",
+  });
+  const alchQ = await decodeTrade2Query(alchSearch.slug);
+  assert.equal(alchQ.filters.trade_filters.filters.price.option, "alch");
+  assert.equal(alchQ.filters.trade_filters.filters.price.max, 2);
+
+  const relSearch = await buildUpgradeSearchUrl(boots, lvl10Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 10,
+    priceCurrency: "relative",
+  });
+  const relQ = await decodeTrade2Query(relSearch.slug);
+  assert.equal(relQ.filters.trade_filters.filters.price.option, undefined);
+  assert.equal(relQ.filters.trade_filters.filters.price.max, 10);
+
+  // Cosmetic "5% increased Light Radius" should not pollute unrecognizedLines
+  const withLightRadius = {
+    ...hateCrusher,
+    item: {
+      ...hateCrusher.item,
+      explicitMods: [
+        ...hateCrusher.item.explicitMods,
+        { description: "5% increased Light Radius", flags: {} },
+      ],
+    },
+  };
+  const resCosmetic = evaluateListingForBuild(accel, withLightRadius, lvl10Profile);
+  assert.equal(resCosmetic.unrecognizedLines.length, 0);
 });
