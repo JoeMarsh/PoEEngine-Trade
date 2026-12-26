@@ -44,7 +44,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   activeGuideStageIdx: null,
   drawerCollapsed: false,
   drawerPos: null,        // { x, y } viewport coords or null for default top-right
-  autoSort: "none",       // none | upgrade | value | dps | ehp
+  autoSort: "auto",       // auto | value | upgrade | sim | dps | ehp | none
+  searchGoal: "auto",     // auto | deals | best
 });
 
 let accelPromise = null;
@@ -434,6 +435,8 @@ async function handleBuildSlotSearch(msg) {
     priceCurrency: msg.priceCurrency || undefined,
     maxLevel: msg.maxLevel != null ? Number(msg.maxLevel) : undefined,
     enforceMaxLevel: msg.enforceMaxLevel !== false,
+    relaxFactor: msg.relaxFactor != null ? Number(msg.relaxFactor) : 1.0,
+    searchGoal: msg.searchGoal || settings.searchGoal || "auto",
     exPerDivine: Number(settings.exPerDivine || 150),
     mode: msg.mode || settings.mode,
     guideStage,

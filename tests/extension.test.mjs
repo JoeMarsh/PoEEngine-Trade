@@ -14,6 +14,7 @@ import {
 } from "../extension/src/lib/pob-codec.js";
 import {
   attachCombatSimBatch,
+  computeDealScore,
   computeDivinePrice,
   evaluateListingForBuild,
   resolveCombatTier,
@@ -862,4 +863,89 @@ test("Unique Gloomform (poe.ninja Grants Skill + -------- format) vs Damnation S
   const fireBreaker = res.buildBreakers.find((w) => w.code === "res_fire");
   assert.ok(fireBreaker, `Expected Fire Res build-breaker warning, got ${JSON.stringify(res.buildBreakers)}`);
   assert.match(fireBreaker.label, /62%/);
+});
+
+test("Deal Score prefers +40%/1Ex over +45%/5Ex and +4%/1Transmute, and Weakest-Slot floors tighten + relax cleanly", async () => {
+  const exPerDiv = 150;
+  const deal40For1Ex = computeDealScore(40, 1 / exPerDiv, exPerDiv);
+  const deal45For5Ex = computeDealScore(45, 5 / exPerDiv, exPerDiv);
+  const deal4For1Trans = computeDealScore(4, 1 / 2000, exPerDiv);
+  const deal62For1Regal = computeDealScore(62.2, 1 / 300, exPerDiv);
+  const dealNeg = computeDealScore(-3.6, 1 / 300, exPerDiv);
+
+  assert.equal(dealNeg, null);
+  assert.ok(deal62For1Regal > deal40For1Ex, `Expected +62%/1Regal (${deal62For1Regal}) > +40%/1Ex (${deal40For1Ex})`);
+  assert.ok(deal40For1Ex > deal45For5Ex * 2, `Expected +40%/1Ex (${deal40For1Ex}) >> +45%/5Ex (${deal45For5Ex})`);
+  assert.ok(deal40For1Ex > deal4For1Trans * 5, `Expected +40%/1Ex (${deal40For1Ex}) >> +4%/1Transmute (${deal4For1Trans})`);
+
+  // Leveling mace (37 DPS) should raise DPS floor above 41 DPS sidegrades and use local weapon phys stat
+  const accel = await getAccel();
+  const lvl14Xml = SAMPLE_POB_XML
+    .replace('level="92"', 'level="14"')
+    .replace("Item Class: Crossbows", "Item Class: Two Hand Maces")
+    .replace("Storm Bite", "Dire Roar")
+    .replace("Dyad Crossbow", "Forge Maul")
+    .replace("Quality: +20% (augmented)", "Quality: +0%")
+    .replace("Physical Damage: 85-175 (augmented)", "Physical Damage: 25-39")
+    .replace("Attacks per Second: 1.65 (augmented)", "Attacks per Second: 1.15")
+    .replace("110% increased Physical Damage", "30% increased Physical Damage")
+    .replace("Adds 18 to 32 Physical Damage", "")
+    .replace("12% increased Attack Speed", "");
+
+  const lvl14Profile = await buildProfileFromPob(lvl14Xml);
+  const ranked = rankSlotsForUpgrade(accel, lvl14Profile);
+
+  // Check grammar & no em dashes in Weakest Slot reasons
+  for (const r of ranked) {
+    assert.ok(!/Only 0 explicit mods/i.test(r.reason), `Should not print 'Only 0 explicit mods': ${r.reason}`);
+    assert.ok(!/Only 1 explicit mods/i.test(r.reason), `Plural grammar bug in reason: ${r.reason}`);
+    assert.ok(!r.reason.includes("—"), `Unexpected em dash in reason: ${r.reason}`);
+  }
+
+  const w1 = ranked.find((r) => r.slot === "Weapon 1");
+  assert.ok(w1, "Expected Weapon 1 in rankings");
+  const wSearch = await buildUpgradeSearchUrl(w1, lvl14Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 1,
+    priceCurrency: "exalted",
+    searchGoal: "deals",
+  });
+  const wDecoded = await decodeTrade2Query(wSearch.slug);
+  assert.equal(wSearch.recommendedGggSort, "dps");
+  const expectedFloor = Math.round(w1.metrics.weaponDps * 1.2);
+  assert.ok(
+    wDecoded.filters.equipment_filters.filters.dps.min >= expectedFloor,
+    `Expected leveling weapon DPS floor >=${expectedFloor} (1.2x of ${w1.metrics.weaponDps}), got ${wDecoded.filters.equipment_filters.filters.dps.min}`
+  );
+  const wWeightGroup = wDecoded.stats.find((s) => s.type === "weight");
+  assert.ok(wWeightGroup, "Expected weight group on weapon search");
+  assert.equal(wWeightGroup.value, undefined, "Attack weapon weight group must not set a hard min that excludes elemental weapons");
+  assert.ok(
+    wWeightGroup.filters.some((f) => f.id === "explicit.stat_1940865751"),
+    "Expected local weapon flat phys stat ID explicit.stat_1940865751"
+  );
+
+  // Relaxing the search (Loosen Filter) drops the DPS floor cleanly
+  const wRelaxed = await buildUpgradeSearchUrl(w1, lvl14Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 1,
+    priceCurrency: "exalted",
+    relaxFactor: 0.72,
+  });
+  const wRelaxedDecoded = await decodeTrade2Query(wRelaxed.slug);
+  assert.ok(
+    wRelaxedDecoded.filters.equipment_filters.filters.dps.min < wDecoded.filters.equipment_filters.filters.dps.min,
+    "Expected relaxFactor=0.72 to lower DPS floor"
+  );
+
+  // Ring search should set a meaningful weighted sum floor (>1) instead of min: 1
+  const ring1 = ranked.find((r) => r.slot === "Ring 1");
+  const rSearch = await buildUpgradeSearchUrl(ring1, lvl14Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 1,
+    priceCurrency: "exalted",
+  });
+  const rDecoded = await decodeTrade2Query(rSearch.slug);
+  const rWeight = rDecoded.stats.find((s) => s.type === "weight");
+  assert.ok(rWeight?.value?.min >= 20, `Expected meaningful weighted sum floor >=20 on Ring 1, got ${rWeight?.value?.min}`);
 });

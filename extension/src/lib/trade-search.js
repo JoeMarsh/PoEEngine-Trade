@@ -45,6 +45,7 @@ export const STAT_IDS = Object.freeze({
   cold_damage: "explicit.stat_3291658075",
   fire_damage: "explicit.stat_3962278098",
   phys_pct: "explicit.stat_1509134228",
+  flat_phys_local: "explicit.stat_1940865751",
   flat_phys_attacks: "explicit.stat_3032590688",
   flat_light_attacks: "explicit.stat_1754445556",
   flat_cold_attacks: "explicit.stat_4067062424",
@@ -148,7 +149,13 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
     if (!category || category === "jewel") continue;
 
     const isUnique = parsed.rarity === "UNIQUE";
-    const modCount = (parsed.matched_lines || []).filter((l) => l.source === "explicit").length;
+    const explicitMatched = (parsed.matched_lines || []).filter(
+      (l) => !["implicit", "enchant", "rune"].includes(l.source)
+    ).length;
+    const unrecCount = Array.isArray(parsed.unrecognized_lines) ? parsed.unrecognized_lines.length : 0;
+    const modCount = explicitMatched > 0
+      ? explicitMatched
+      : ((parsed.rarity === "RARE" || parsed.rarity === "MAGIC") ? unrecCount : 0);
     const life = sumStat(parsed, ["Life"]);
     const eleRes = sumStat(parsed, ["FireResist", "ColdResist", "LightningResist"]) + sumStat(parsed, ["ElementalResist"]) * 3;
     const chaosRes = sumStat(parsed, ["ChaosResist"]);
@@ -167,10 +174,16 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
     } else {
       if (modCount <= 3) {
         headroom += 28;
-        reasons.push(`Only ${modCount} explicit mods`);
+        if (modCount === 0) {
+          reasons.push(parsed.rarity === "NORMAL" ? "White base (no explicit mods)" : "Low mod count");
+        } else if (modCount === 1) {
+          reasons.push("Only 1 explicit mod");
+        } else {
+          reasons.push(`Only ${modCount} explicit mods`);
+        }
       } else if (modCount === 4) {
         headroom += 15;
-        reasons.push("4 explicit mods (room for 5–6 mod upgrade)");
+        reasons.push("4 explicit mods (room for 5-6 mod upgrade)");
       }
 
       if (eq.slot === "Boots") {
@@ -179,14 +192,14 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
           reasons.push(`Low Movement Speed (${ms || 0}%)`);
         } else if (ms < 30) {
           headroom += 14;
-          reasons.push(`${ms}% MS (30–35% MS available)`);
+          reasons.push(`${ms}% MS (30-35% MS available)`);
         }
       }
 
       if (eq.slot === "Weapon 1") {
         if (isAttack && weaponDps > 0 && weaponDps < 550) {
           headroom += 26;
-          reasons.push(`${Math.round(weaponDps)} Weapon DPS — big DPS headroom`);
+          reasons.push(`${Math.round(weaponDps)} Weapon DPS (big DPS headroom)`);
         } else if (isAttack && weaponDps > 0 && weaponDps < 750) {
           headroom += 14;
           reasons.push(`${Math.round(weaponDps)} Weapon DPS`);
@@ -322,6 +335,10 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   const league = String(options.league || DEFAULT_POE2_LEAGUES[0]).trim() || "Standard";
   const priceSpec = buildPriceFilter(options);
   const mode = options.mode || "balanced";
+  const rawRelax = Number(options.relaxFactor);
+  const relaxFactor = Number.isFinite(rawRelax) && rawRelax > 0
+    ? Math.min(1.25, Math.max(0.5, rawRelax))
+    : 1.0;
   const guideStage = options.guideStage || null;
   const guideSlot = guideStage?.gearSlots?.find((g) => g.slot === slotInfo.slot) || null;
   const charLevel = Number(buildProfile?.level || 0);
@@ -367,6 +384,8 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
       url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
       slug,
       summary: `Unique: ${targetUniqueName}${maxLevel > 0 ? ` (≤ Lv ${maxLevel})` : ""}${priceSpec.label ? ` (${priceSpec.label})` : ""}`,
+      recommendedGggSort: null,
+      relaxFactor,
       query,
     };
   }
@@ -403,13 +422,16 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   if (maxLevel > 0) summaryParts.push(`≤ Lv ${maxLevel}`);
 
   const m = slotInfo.metrics || {};
+  let weightMin = null;
+  let recommendedGggSort = "sum";
 
   // Slot-specific practical floor filters scaled to character level so leveling searches return real equippable upgrades
   if (effectiveCategory === "armour.boots") {
     const levelMsCap = maxLevel > 0 && maxLevel <= 20
       ? 10
       : (isEarlyLeveling ? 15 : (maxLevel > 0 && maxLevel <= 55 ? 20 : 25));
-    const msFloor = Math.min(35, Math.max(levelMsCap, m.ms || 0));
+    const baseMsFloor = Math.min(35, Math.max(levelMsCap, m.ms || 0));
+    const msFloor = relaxFactor < 0.9 ? Math.max(0, Math.floor((baseMsFloor * relaxFactor) / 5) * 5) : baseMsFloor;
     if (msFloor >= 10) {
       andFilters.push({ id: STAT_IDS.move_speed, value: { min: msFloor } });
       summaryParts.push(`${msFloor}%+ MS`);
@@ -418,19 +440,24 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
 
   if (effectiveCategory.startsWith("weapon.")) {
     if (isAttack && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(effectiveCategory)) {
+      recommendedGggSort = "dps";
       if (m.weaponDps > 20 && effectiveCategory === slotInfo.category) {
-        const dpsFloor = Math.round(m.weaponDps * (isEarlyLeveling ? 1.1 : 1.05));
+        const baseMult = (isEarlyLeveling || m.weaponDps < 120)
+          ? 1.22
+          : (m.weaponDps < 400 ? 1.14 : 1.08);
+        const dpsFloor = Math.max(15, Math.round(m.weaponDps * baseMult * relaxFactor));
         equipFilters.dps = { min: dpsFloor };
         summaryParts.push(`≥${dpsFloor} DPS`);
       }
-      if (isEarlyLeveling) {
-        weightFilters.push(
-          { id: STAT_IDS.phys_pct, value: { weight: 1.5 } },
-          { id: STAT_IDS.flat_phys_attacks, value: { weight: 2.5 } },
-          { id: STAT_IDS.attack_speed, value: { weight: 2.0 } }
-        );
-      }
+      // Show helpful local-DPS weights without excluding high-elemental weapons via a hard weight min
+      weightFilters.push(
+        { id: STAT_IDS.phys_pct, value: { weight: 1.5 } },
+        { id: STAT_IDS.flat_phys_local, value: { weight: 2.5 } },
+        { id: STAT_IDS.attack_speed, value: { weight: 2.0 } }
+      );
+      weightMin = null;
     } else if (!isAttack) {
+      recommendedGggSort = "sum";
       weightFilters.push(
         { id: STAT_IDS.lvl_spell, value: { weight: 35 } },
         { id: STAT_IDS.spell_damage, value: { weight: 1.0 } },
@@ -438,6 +465,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
         { id: STAT_IDS.crit_chance_spells, value: { weight: isCrit ? 1.5 : 0.4 } },
         { id: STAT_IDS.mana_regen, value: { weight: 0.6 } }
       );
+      weightMin = relaxFactor < 0.8 ? 1 : Math.max(1, Math.round((isEarlyLeveling ? 18 : 45) * relaxFactor));
       summaryParts.push("Weighted Caster");
     }
   } else {
@@ -445,12 +473,21 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     const ehpBoost = mode === "hc" ? 1.6 : (mode === "dps" ? 0.7 : 1.0);
     const dpsBoost = mode === "dps" ? 1.5 : (mode === "hc" ? 0.6 : 1.0);
 
+    const lifeW = Number((1.2 * ehpBoost).toFixed(2));
+    const esW = Number((1.1 * ehpBoost).toFixed(2));
+    const eleResW = Number((1.0 * ehpBoost).toFixed(2));
+    const chaosResW = Number((1.6 * ehpBoost).toFixed(2));
+
+    let equippedWeightSum = 0;
+
     if (!isEsHeavy) {
-      weightFilters.push({ id: STAT_IDS.pseudo_life, value: { weight: Number((1.2 * ehpBoost).toFixed(2)) } });
+      weightFilters.push({ id: STAT_IDS.pseudo_life, value: { weight: lifeW } });
+      equippedWeightSum += Math.max(0, Number(m.life || 0)) * lifeW;
     } else {
-      weightFilters.push({ id: STAT_IDS.pseudo_es, value: { weight: Number((1.1 * ehpBoost).toFixed(2)) } });
+      weightFilters.push({ id: STAT_IDS.pseudo_es, value: { weight: esW } });
+      equippedWeightSum += Math.max(0, Number(m.armourEs || 0)) * esW * 0.45;
       if (!isEarlyLeveling && /Helmet|Body Armour|Gloves|Boots/.test(slotInfo.slot) && m.armourEs >= 80) {
-        const esFloor = Math.round(m.armourEs * 0.95);
+        const esFloor = Math.max(40, Math.round(m.armourEs * 0.95 * relaxFactor));
         equipFilters.es = { min: esFloor };
         summaryParts.push(`≥${esFloor} ES`);
       }
@@ -458,14 +495,16 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
 
     // Preserve needed resistances if the equipped item already carries substantial res
     if (!isEarlyLeveling && m.eleRes >= 35) {
-      const resFloor = Math.max(20, Math.round(m.eleRes * (isLeveling ? 0.55 : 0.65)));
+      const resFloor = Math.max(15, Math.round(m.eleRes * (isLeveling ? 0.55 : 0.65) * relaxFactor));
       andFilters.push({ id: STAT_IDS.pseudo_ele_res, value: { min: resFloor } });
       summaryParts.push(`${resFloor}%+ Ele Res`);
     }
-    weightFilters.push({ id: STAT_IDS.pseudo_ele_res, value: { weight: Number((1.0 * ehpBoost).toFixed(2)) } });
+    weightFilters.push({ id: STAT_IDS.pseudo_ele_res, value: { weight: eleResW } });
+    equippedWeightSum += Math.max(0, Number(m.eleRes || 0)) * eleResW;
 
     if (needsChaosRes) {
-      weightFilters.push({ id: STAT_IDS.pseudo_chaos_res, value: { weight: Number((1.6 * ehpBoost).toFixed(2)) } });
+      weightFilters.push({ id: STAT_IDS.pseudo_chaos_res, value: { weight: chaosResW } });
+      equippedWeightSum += Math.max(0, Number(m.chaosRes || 0)) * chaosResW;
     }
     weightFilters.push({ id: STAT_IDS.pseudo_attrs, value: { weight: 0.45 } });
 
@@ -496,6 +535,14 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
         { id: STAT_IDS.crit_dmg, value: { weight: Number((1.5 * dpsBoost).toFixed(2)) } }
       );
     }
+
+    // Floor weighted sum near the equipped item's own score (or a gentle level baseline for white/empty slots)
+    const levelWeightFloor = isEarlyLeveling ? 20 : (isLeveling ? 45 : 75);
+    const targetWeightMin = Math.max(levelWeightFloor, equippedWeightSum * 0.85);
+    weightMin = relaxFactor < 0.78 ? 1 : Math.max(1, Math.round(targetWeightMin * relaxFactor));
+    if (weightMin > 1) {
+      summaryParts.push(`Sum ≥${weightMin}`);
+    }
   }
 
   if (Object.keys(equipFilters).length) {
@@ -504,11 +551,14 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
 
   const statGroups = [{ type: "and", filters: andFilters }];
   if (weightFilters.length) {
-    statGroups.push({
+    const wGroup = {
       type: "weight",
-      value: { min: 1 },
       filters: weightFilters,
-    });
+    };
+    if (weightMin !== null && weightMin > 0) {
+      wGroup.value = { min: weightMin };
+    }
+    statGroups.push(wGroup);
   }
 
   if (priceSpec.label) {
@@ -526,6 +576,9 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     url: `${TRADE2_BASE_URL}/${encodeURIComponent(league)}/${slug}`,
     slug,
     summary: summaryParts.join(" · "),
+    category: effectiveCategory,
+    recommendedGggSort,
+    relaxFactor,
     query,
   };
 }

@@ -47,6 +47,21 @@ const CURRENCY_SHORT_LABEL = {
   mirror: "Mirror",
 };
 
+/**
+ * Value-for-money Deal Score used by "Best Deals" sorting.
+ * Prefers big cheap upgrades (+40% for 1 Ex beats +45% for 5 Ex) while a small
+ * trade-friction floor (~0.5 Ex) prevents tiny +3% 1-Transmute sidegrades from
+ * outranking major upgrades.
+ */
+export function computeDealScore(compositePct, divineValue, exPerDivine = 150) {
+  const pct = Number(compositePct || 0);
+  const div = Number(divineValue || 0);
+  if (!Number.isFinite(pct) || pct <= 0) return null;
+  if (!Number.isFinite(div) || div <= 0) return Number(pct.toFixed(2));
+  const frictionDiv = 0.5 / Math.max(1, Number(exPerDivine) || 150);
+  return Number((Math.pow(pct, 1.6) / (div + frictionDiv)).toFixed(2));
+}
+
 const COSMETIC_MOD_RE = /^\d+% increased Light Radius$/i;
 
 const SCORE_MODES = {
@@ -1079,6 +1094,11 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     divineValue > 0 && bestResult.compositePct > 0
       ? Number((bestResult.compositePct / divineValue).toFixed(2))
       : null;
+  const dealScore = computeDealScore(
+    bestResult.compositePct,
+    divineValue,
+    Number(options.exPerDivine || 150)
+  );
 
   // Format a readable value chip (e.g. "+14.3% / Ex" for Exalted items, "+12.4% / Div" for Div items)
   let valueLabel = "";
@@ -1134,6 +1154,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     ehpPct: bestResult.netEhpPct,
     compositePct: bestResult.compositePct,
     valuePerDivine,
+    dealScore,
     valueLabel,
     price: meta.price,
     deltas: {

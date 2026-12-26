@@ -37,7 +37,8 @@
       activeGuideStageIdx: null,
       drawerCollapsed: false,
       drawerPos: null,
-      autoSort: "none",
+      autoSort: "auto",
+      searchGoal: "auto",
     },
     slotRankings: [],
     wasm: null,
@@ -45,9 +46,47 @@
 
   let flushTimer = null;
   let forcedSlot = "";
-  let currentSort = "none";
+  let currentSort = "auto";
+  let pendingResort = false;
+  let loosenOffer = null;
   let activeDrawerTab = "hunter"; // hunter | import | settings
   let contextDead = false;
+
+  const HUNT_STATE_KEY = "pe_last_hunt_v1";
+
+  function resolveEffectiveSearchGoal() {
+    const g = state.settings.searchGoal;
+    if (g === "deals" || g === "best") return g;
+    const lvl = Number(state.activeBuild?.level || 0);
+    return lvl > 0 && lvl <= 60 ? "deals" : "best";
+  }
+
+  function resolveEffectiveSort() {
+    const saved = state.settings.autoSort;
+    if (saved && saved !== "auto") return saved;
+    return resolveEffectiveSearchGoal() === "deals" ? "value" : "upgrade";
+  }
+
+  function readLastHunt() {
+    try {
+      const raw = sessionStorage.getItem(HUNT_STATE_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || Date.now() - Number(obj.ts || 0) > 120000) return null;
+      const curBase = window.location.href.split("#")[0];
+      const huntBase = String(obj.url || "").split("#")[0];
+      if (!huntBase || curBase !== huntBase) return null;
+      return obj;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveLastHunt(obj) {
+    try {
+      sessionStorage.setItem(HUNT_STATE_KEY, JSON.stringify(obj));
+    } catch {}
+  }
 
   function markContextInvalidated() {
     if (contextDead) return;
@@ -295,9 +334,8 @@
         if (row) renderRowBadge(row, res);
       }
       updateDrawerSummary(resp.totalMs, resp.simMs, resp.simTier);
-      if (currentSort !== "none") {
-        applyRowSort(currentSort);
-      }
+      maybeAutoSortRows();
+      inspectHuntResults();
     }
 
     if (pendingIds.size && !contextDead) {
@@ -599,6 +637,8 @@
 
   function applyRowSort(sortMode) {
     currentSort = sortMode;
+    pendingResort = false;
+    updateActionBanner();
     const container = document.querySelector(".resultset");
     if (!container) return;
     const rows = Array.from(container.querySelectorAll(":scope > .row[data-id]"));
@@ -608,14 +648,26 @@
       const id = row.getAttribute("data-id");
       const r = evalCache.get(id);
       if (sortMode === "none") return -(rowOriginalOrder.get(row) ?? 0);
-      if (!r || !r.ok) return -999999;
+      if (!r || !r.ok) return -1e12;
       const cantEquip = (r.buildBreakers || []).some((w) => w.code === "req_level" || w.code?.startsWith("req_"));
-      const equipOffset = cantEquip ? -10000 : 0;
-      if (sortMode === "upgrade") return r.compositePct + equipOffset;
-      if (sortMode === "sim") return (r.combatSim?.deltas?.simFitness ?? r.compositePct) + equipOffset;
-      if (sortMode === "value") return (r.valuePerDivine ?? -99999) + equipOffset;
-      if (sortMode === "dps") return r.dpsPct + equipOffset;
-      if (sortMode === "ehp") return r.ehpPct + equipOffset;
+      const hasHighBreaker = (r.buildBreakers || []).some((w) => w.severity === "high" && w.code !== "req_level" && !w.code?.startsWith("req_"));
+      const priceDiv = Number(r.price?.divineValue || 0);
+      // Small price tie-breaker favoring cheaper items when upgrade scores are nearly equal
+      const cheapTie = priceDiv > 0 ? Math.min(0.35, 0.02 / (priceDiv + 0.05)) : 0;
+
+      if (sortMode === "value") {
+        if (cantEquip) return -1e9 + (r.compositePct || 0);
+        if (hasHighBreaker) return -1e7 + (r.compositePct || 0);
+        if (r.compositePct <= 0) return -1e5 + r.compositePct;
+        const ds = Number(r.dealScore ?? r.valuePerDivine ?? r.compositePct);
+        return ds;
+      }
+
+      const equipOffset = (cantEquip ? -10000 : 0) + (hasHighBreaker ? -250 : 0);
+      if (sortMode === "upgrade") return r.compositePct + cheapTie + equipOffset;
+      if (sortMode === "sim") return (r.combatSim?.deltas?.simFitness ?? r.compositePct) + cheapTie + equipOffset;
+      if (sortMode === "dps") return r.dpsPct + cheapTie + equipOffset;
+      if (sortMode === "ehp") return r.ehpPct + cheapTie + equipOffset;
       return 0;
     };
 
@@ -623,6 +675,155 @@
     for (const row of rows) {
       container.appendChild(row);
     }
+  }
+
+  function maybeAutoSortRows() {
+    const effSort = currentSort === "auto" ? resolveEffectiveSort() : currentSort;
+    if (effSort === "none") return;
+    if (window.scrollY < 380) {
+      applyRowSort(effSort);
+    } else {
+      pendingResort = true;
+      updateActionBanner();
+    }
+  }
+
+  function parseTotalMatchedFromDom() {
+    const header = document.querySelector(".resultset-header, .results .row-total, .results h3");
+    const txt = String(header?.textContent || "").replace(/\s+/g, " ").trim();
+    if (!txt) return null;
+    if (/no results found/i.test(txt)) return 0;
+    const mMatched = /(\d[\d,]*)\s*matched/i.exec(txt);
+    if (mMatched) return Number(mMatched[1].replace(/,/g, ""));
+    const mShowing = /showing\s+(\d[\d,]*)\s+result/i.exec(txt);
+    if (mShowing) return Number(mShowing[1].replace(/,/g, ""));
+    return null;
+  }
+
+  function findGggSortTrigger(kind) {
+    const firstRow = document.querySelector(".resultset .row[data-id]");
+    if (!firstRow) return null;
+    if (kind === "dps") {
+      const byAttr = firstRow.querySelector('[data-field="dps"]');
+      if (byAttr) return byAttr;
+      const cands = firstRow.querySelectorAll(".itemPopupAdditional span, .itemPopupAdditional button, .middle span[class*='sort'], .middle .dps");
+      for (const el of cands) {
+        const t = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        if (/^dps\s*:/i.test(t) && !/physical|elemental|chaos/i.test(t)) return el;
+      }
+    } else if (kind === "sum") {
+      const byAttr = firstRow.querySelector('[data-field^="statgroup"]');
+      if (byAttr) return byAttr;
+      const cands = firstRow.querySelectorAll(".itemPopupAdditional span, .middle span, .middle .sum");
+      for (const el of cands) {
+        const t = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        if (/^sum\s*:/i.test(t)) return el;
+      }
+    }
+    return null;
+  }
+
+  function inspectHuntResults() {
+    const hunt = readLastHunt();
+    if (!hunt) {
+      if (loosenOffer) {
+        loosenOffer = null;
+        updateActionBanner();
+      }
+      return;
+    }
+
+    const totalMatched = parseTotalMatchedFromDom();
+    if (totalMatched === null) return;
+
+    // In "Max Upgrade" mode with a Max price set and >30 matches, ask GGG once to sort by DPS/SUM DESC
+    // so we evaluate the strongest 50 items within budget instead of the 50 cheapest.
+    if (
+      hunt.searchGoal === "best" &&
+      Number(hunt.maxPrice || 0) > 0 &&
+      totalMatched > 30 &&
+      !hunt.gggSorted &&
+      hunt.recommendedGggSort
+    ) {
+      const trigger = findGggSortTrigger(hunt.recommendedGggSort);
+      if (trigger) {
+        hunt.gggSorted = true;
+        saveLastHunt(hunt);
+        evalCache.clear();
+        pendingIds.clear();
+        const label = hunt.recommendedGggSort === "dps" ? "DPS" : "Weighted Sum";
+        setTransientSummary(`Sorting ${totalMatched.toLocaleString()} matches by highest ${label} in budget...`, {
+          isWarn: false,
+          durationMs: 5500,
+        });
+        trigger.click();
+        return;
+      }
+    }
+
+    // If a Weakest-Slot filter returned <5 matches, offer a 1-click "Loosen Filter" retry
+    if (totalMatched < 5 && Number(hunt.relaxFactor || 1) > 0.6) {
+      loosenOffer = { hunt, totalMatched };
+    } else {
+      loosenOffer = null;
+    }
+    updateActionBanner();
+  }
+
+  function updateActionBanner() {
+    const banner = document.getElementById("pe-action-banner");
+    if (!banner) return;
+    if (loosenOffer) {
+      const n = loosenOffer.totalMatched;
+      banner.hidden = false;
+      banner.innerHTML = `
+        <span>Only ${n} match${n === 1 ? "" : "es"} for ${esc(loosenOffer.hunt.slot)}</span>
+        <button type="button" class="pe-banner-btn" id="peLoosenFilterBtn">Loosen Filter ↻</button>
+      `;
+      banner.querySelector("#peLoosenFilterBtn")?.addEventListener("click", async () => {
+        const h = loosenOffer?.hunt;
+        if (!h) return;
+        const nextRelax = Number(Math.max(0.55, Number(h.relaxFactor || 1) * 0.72).toFixed(2));
+        const resp = await safeSendMessage({
+          type: "BUILD_SLOT_SEARCH_URL",
+          slot: h.slot,
+          league: h.league || detectLeagueFromPath(),
+          maxPrice: h.maxPrice,
+          priceCurrency: h.priceCurrency,
+          enforceMaxLevel: h.enforceMaxLevel,
+          relaxFactor: nextRelax,
+          searchGoal: h.searchGoal,
+          mode: state.settings.mode,
+        });
+        if (resp?.ok && resp.url) {
+          saveLastHunt({
+            ...h,
+            relaxFactor: nextRelax,
+            recommendedGggSort: resp.recommendedGggSort || null,
+            url: resp.url,
+            ts: Date.now(),
+            gggSorted: false,
+          });
+          window.location.assign(resp.url);
+        }
+      });
+      return;
+    }
+    if (pendingResort) {
+      banner.hidden = false;
+      banner.innerHTML = `
+        <span>New items scored</span>
+        <button type="button" class="pe-banner-btn" id="peResortNowBtn">Re-sort ↑</button>
+      `;
+      banner.querySelector("#peResortNowBtn")?.addEventListener("click", () => {
+        const effSort = currentSort === "auto" ? resolveEffectiveSort() : currentSort;
+        applyRowSort(effSort);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+      return;
+    }
+    banner.hidden = true;
+    banner.innerHTML = "";
   }
 
   // ---- Collapsible & Draggable Trade Copilot Floating Drawer ----
@@ -878,6 +1079,9 @@
         </select>`
       : "";
 
+    const effGoal = resolveEffectiveSearchGoal();
+    const effSort = resolveEffectiveSort();
+    currentSort = effSort;
     const dealCur = String(state.settings.liveAlertCurrency || "divine");
     const dealAmt = Number(state.settings.liveAlertMaxAmount ?? 10);
 
@@ -906,18 +1110,19 @@
           </div>
         ` : `<div class="pe-char-meta pe-warn-text">No active build loaded</div>`}
         <div id="pe-scored-summary" class="pe-summary-line">Ready on ${esc(detectLeagueFromPath())}</div>
+        <div id="pe-action-banner" class="pe-action-banner" hidden></div>
       </div>
 
       <div class="pe-controls-grid">
         <label class="pe-field">
           <span>Sort Page</span>
           <select id="peSortSelect" class="pe-select">
-            <option value="none" ${currentSort === "none" ? "selected" : ""}>Trade Default</option>
-            <option value="upgrade" ${currentSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
-            <option value="sim" ${currentSort === "sim" ? "selected" : ""}>Best Combat Sim</option>
-            <option value="value" ${currentSort === "value" ? "selected" : ""}>Best % / Value</option>
-            <option value="dps" ${currentSort === "dps" ? "selected" : ""}>Best DPS %</option>
-            <option value="ehp" ${currentSort === "ehp" ? "selected" : ""}>Best EHP %</option>
+            <option value="value" ${effSort === "value" ? "selected" : ""}>Best Deals (Value)</option>
+            <option value="upgrade" ${effSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
+            <option value="sim" ${effSort === "sim" ? "selected" : ""}>Best Combat Sim</option>
+            <option value="dps" ${effSort === "dps" ? "selected" : ""}>Best DPS %</option>
+            <option value="ehp" ${effSort === "ehp" ? "selected" : ""}>Best EHP %</option>
+            <option value="none" ${effSort === "none" ? "selected" : ""}>Trade Default</option>
           </select>
         </label>
         <label class="pe-field">
@@ -959,6 +1164,10 @@
       </div>
 
       <div class="pe-tab-body" ${activeDrawerTab === "hunter" ? "" : "hidden"}>
+        <div class="pe-goal-row" title="Choose between cheapest big upgrades vs strongest item under your Max price">
+          <button type="button" class="pe-goal-btn ${effGoal === "deals" ? "is-active" : ""}" data-pe-goal="deals" title="Cheapest big upgrades (e.g. +40% for 1 Ex beats +45% for 5 Ex). Searches lowest price above upgrade floor + sorts by Deal Value.">Best Deals</button>
+          <button type="button" class="pe-goal-btn ${effGoal === "best" ? "is-active" : ""}" data-pe-goal="best" title="Purely the strongest upgrade under your Max price. Pulls highest DPS/Sum from GGG when >30 matches + sorts by Upgrade %.">Max Upgrade</button>
+        </div>
         <div class="pe-budget-bar">
           <span>Max:</span>
           <input type="number" id="peBudgetAmt" class="pe-num-input pe-budget-num" min="1" max="9999" value="${effAmount > 0 ? effAmount : 5}" ${effCurrency === "any" ? "disabled" : ""} />
@@ -1014,6 +1223,7 @@
     bindDrawerEvents(root);
     applyDrawerPosition(root);
     updateDrawerSummary();
+    updateActionBanner();
   }
 
   function bindDrawerEvents(root) {
@@ -1035,8 +1245,20 @@
       }
     });
 
-    root.querySelector("#peSortSelect")?.addEventListener("change", (e) => {
-      applyRowSort(e.target.value);
+    root.querySelector("#peSortSelect")?.addEventListener("change", async (e) => {
+      const nextSort = e.target.value;
+      applyRowSort(nextSort);
+      await updateSettings({ autoSort: nextSort }, false);
+    });
+
+    root.querySelectorAll("[data-pe-goal]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const goal = btn.getAttribute("data-pe-goal");
+        const nextSort = goal === "deals" ? "value" : "upgrade";
+        currentSort = nextSort;
+        await updateSettings({ searchGoal: goal, autoSort: nextSort }, false);
+        applyRowSort(nextSort);
+      });
     });
 
     root.querySelector("#peModeSelect")?.addEventListener("change", async (e) => {
@@ -1072,7 +1294,7 @@
       setTransientSummary("↻ Refreshing character in background...", { isWarn: false, durationMs: 25000 });
       try {
         const resp = await safeSendMessage({ type: "REFRESH_ACTIVE_BUILD" });
-        if (contextInvalidated) return;
+        if (contextDead) return;
         if (resp?.ok) {
           const lvl = resp.build?.level ? ` Lv ${resp.build.level}` : "";
           const name = resp.build?.name || "character";
@@ -1146,27 +1368,43 @@
         ? 0
         : Math.max(1, Number(root.querySelector("#peBudgetAmt")?.value || state.settings.hunterBudgetAmount || 5));
       const enforceLvl = state.settings.enforceMaxLevel !== false;
+      const searchGoal = resolveEffectiveSearchGoal();
+      const league = detectLeagueFromPath();
       btn.disabled = true;
       btn.textContent = "...";
       try {
         const resp = await safeSendMessage({
           type: "BUILD_SLOT_SEARCH_URL",
           slot,
-          league: detectLeagueFromPath(),
+          league,
           maxPrice,
           priceCurrency,
           enforceMaxLevel: enforceLvl,
+          relaxFactor: 1.0,
+          searchGoal,
           mode: state.settings.mode,
         });
         if (resp?.ok && resp.url) {
-          if (openInNewTab) {
-            window.open(resp.url, "_blank", "noopener");
-          } else {
+          if (!openInNewTab) {
+            saveLastHunt({
+              slot,
+              league,
+              maxPrice,
+              priceCurrency,
+              enforceMaxLevel: enforceLvl,
+              searchGoal,
+              relaxFactor: resp.relaxFactor || 1.0,
+              recommendedGggSort: resp.recommendedGggSort || null,
+              url: resp.url,
+              ts: Date.now(),
+              gggSorted: false,
+            });
             window.location.assign(resp.url);
+          } else {
+            window.open(resp.url, "_blank", "noopener");
           }
         } else if (resp?.error) {
-          const el = document.getElementById("pe-scored-summary");
-          if (el) el.textContent = `⚠ ${resp.error}`;
+          setTransientSummary(`⚠ ${resp.error}`, { isWarn: true, durationMs: 6000 });
         }
       } finally {
         btn.disabled = false;
@@ -1269,7 +1507,12 @@
           state.settings = { ...state.settings, ...next };
           const root = document.getElementById("pe-trade-copilot");
           if (root && !root.classList.contains("pe-is-dragging")) {
-            if (Boolean(prev.drawerCollapsed) !== Boolean(next.drawerCollapsed)) {
+            if (
+              Boolean(prev.drawerCollapsed) !== Boolean(next.drawerCollapsed) ||
+              prev.autoSort !== next.autoSort ||
+              prev.searchGoal !== next.searchGoal
+            ) {
+              currentSort = resolveEffectiveSort();
               ensureDrawer();
             } else {
               applyDrawerPosition(root);
@@ -1285,26 +1528,34 @@
     if (resp?.ok) {
       state = { ...state, ...resp };
     }
+    currentSort = resolveEffectiveSort();
     ensureDrawer();
     if (contextDead) return;
     if (forceRescore) evalCache.clear();
     queueVisibleRows(forceRescore);
+    inspectHuntResults();
   }
 
   // Watch `.resultset` dynamically for new search results, pagination, and live search updates
   const domObserver = new MutationObserver((mutations) => {
     let sawRow = false;
+    let sawHeader = false;
     for (const m of mutations) {
       for (const node of m.addedNodes) {
         if (node.nodeType !== 1) continue;
         if (node.matches?.(".row[data-id]") || node.querySelector?.(".row[data-id]")) {
           sawRow = true;
-          break;
+        }
+        if (
+          node.matches?.(".resultset-header, .row-total, .results h3") ||
+          node.querySelector?.(".resultset-header, .row-total, .results h3")
+        ) {
+          sawHeader = true;
         }
       }
-      if (sawRow) break;
     }
     if (sawRow) queueVisibleRows(false);
+    if (sawHeader) inspectHuntResults();
   });
 
   domObserver.observe(document.body, { childList: true, subtree: true });

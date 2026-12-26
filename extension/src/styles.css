@@ -495,6 +495,61 @@
   color: #fcd34d;
 }
 
+.pe-action-banner {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(200, 155, 60, 0.45);
+  background: rgba(200, 155, 60, 0.12);
+  font-size: 11px;
+  color: #f5d78c;
+}
+
+.pe-banner-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(200, 155, 60, 0.65);
+  background: rgba(200, 155, 60, 0.22);
+  color: #fde68a;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pe-banner-btn:hover {
+  background: rgba(200, 155, 60, 0.36);
+}
+
+.pe-goal-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-bottom: 7px;
+}
+
+.pe-goal-btn {
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #bdb5a8;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+}
+
+.pe-goal-btn.is-active {
+  border-color: #c89b3c;
+  background: rgba(200, 155, 60, 0.2);
+  color: #f5d78c;
+}
+
 .pe-controls-grid {
   padding: 6px 12px 10px;
   display: grid;
