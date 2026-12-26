@@ -43,6 +43,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   activeGuideId: "",
   activeGuideStageIdx: null,
   drawerCollapsed: false,
+  drawerPos: null,        // { x, y } viewport coords or null for default top-right
   autoSort: "none",       // none | upgrade | value | dps | ehp
 });
 

@@ -339,7 +339,9 @@
   color: #f5d78c;
   font-weight: 700;
   font-size: 12.5px;
-  cursor: pointer;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
 }
 
@@ -351,6 +353,17 @@
   box-shadow: 0 0 8px #4ade80;
 }
 
+.pe-drawer.pe-is-dragging {
+  user-select: none;
+  border-color: rgba(245, 200, 91, 0.85);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+}
+
+.pe-drawer.pe-is-dragging .pe-drawer-head,
+.pe-drawer.pe-is-dragging .pe-fab {
+  cursor: grabbing;
+}
+
 .pe-drawer-head {
   display: flex;
   align-items: center;
@@ -358,6 +371,20 @@
   padding: 10px 12px;
   border-bottom: 1px solid rgba(200, 155, 60, 0.25);
   background: rgba(200, 155, 60, 0.08);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.pe-drag-grip {
+  color: rgba(200, 155, 60, 0.55);
+  font-size: 13px;
+  letter-spacing: -1px;
+  line-height: 1;
+}
+
+.pe-drawer-head:hover .pe-drag-grip {
+  color: #f5c85b;
 }
 
 .pe-brand {

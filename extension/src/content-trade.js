@@ -36,6 +36,7 @@
       activeGuideId: "",
       activeGuideStageIdx: null,
       drawerCollapsed: false,
+      drawerPos: null,
       autoSort: "none",
     },
     slotRankings: [],
@@ -621,7 +622,123 @@
     }
   }
 
-  // ---- Collapsible Trade Copilot Floating Drawer ----
+  // ---- Collapsible & Draggable Trade Copilot Floating Drawer ----
+
+  let activeDragCleanup = null;
+
+  function clampDrawerCoords(root, x, y) {
+    const collapsed = root.classList.contains("pe-drawer-collapsed");
+    const width = Math.max(collapsed ? 110 : 320, root.offsetWidth || (collapsed ? 124 : 320));
+    const height = Math.max(40, root.offsetHeight || (collapsed ? 42 : 240));
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - width - pad);
+    const maxY = Math.max(pad, window.innerHeight - Math.min(height, collapsed ? height : 120) - pad);
+    return {
+      x: Math.round(Math.min(maxX, Math.max(pad, x))),
+      y: Math.round(Math.min(maxY, Math.max(pad, y))),
+    };
+  }
+
+  function applyDrawerPosition(root) {
+    if (!root) return;
+    const pos = state.settings.drawerPos;
+    const collapsed = root.classList.contains("pe-drawer-collapsed");
+    if (pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))) {
+      const clamped = clampDrawerCoords(root, Number(pos.x), Number(pos.y));
+      root.style.left = `${clamped.x}px`;
+      root.style.top = `${clamped.y}px`;
+      root.style.right = "auto";
+      root.style.maxHeight = collapsed ? "" : `${Math.max(220, window.innerHeight - clamped.y - 12)}px`;
+    } else {
+      root.style.left = "";
+      root.style.top = "";
+      root.style.right = "";
+      root.style.maxHeight = "";
+    }
+  }
+
+  function attachDrawerDrag(root, handleEl, { isFab = false } = {}) {
+    if (!root || !handleEl) return;
+    let suppressClick = false;
+
+    if (isFab) {
+      handleEl.addEventListener("click", (e) => {
+        if (suppressClick) {
+          suppressClick = false;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    }
+
+    handleEl.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button:not(.pe-fab), a, input, select, textarea")) return;
+      if (state.settings.drawerPos) {
+        updateSettings({ drawerPos: null }, false);
+      }
+    });
+
+    handleEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if (!isFab && e.target.closest("button, a, input, select, textarea")) return;
+
+      const rect = root.getBoundingClientRect();
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      const offsetX = e.clientX - rect.left;
+      const offsetY = e.clientY - rect.top;
+      let dragging = false;
+      let latestPos = null;
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startClientX;
+        const dy = ev.clientY - startClientY;
+        if (!dragging && Math.hypot(dx, dy) < 4) return;
+        if (!dragging) {
+          dragging = true;
+          root.classList.add("pe-is-dragging");
+        }
+        ev.preventDefault();
+        const clamped = clampDrawerCoords(root, ev.clientX - offsetX, ev.clientY - offsetY);
+        latestPos = clamped;
+        root.style.left = `${clamped.x}px`;
+        root.style.top = `${clamped.y}px`;
+        root.style.right = "auto";
+        if (!root.classList.contains("pe-drawer-collapsed")) {
+          root.style.maxHeight = `${Math.max(220, window.innerHeight - clamped.y - 12)}px`;
+        }
+      };
+
+      const finish = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+        activeDragCleanup = null;
+        if (dragging) {
+          root.classList.remove("pe-is-dragging");
+          if (isFab) {
+            suppressClick = true;
+            setTimeout(() => { suppressClick = false; }, 0);
+          }
+          if (latestPos) {
+            state.settings = { ...state.settings, drawerPos: latestPos };
+            safeSendMessage({ type: "UPDATE_SETTINGS", settings: { drawerPos: latestPos } });
+          }
+        }
+      };
+
+      if (activeDragCleanup) activeDragCleanup();
+      activeDragCleanup = finish;
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    const root = document.getElementById("pe-trade-copilot");
+    if (root) applyDrawerPosition(root);
+  });
 
   function ensureDrawer() {
     let root = document.getElementById("pe-trade-copilot");
@@ -650,12 +767,15 @@
 
     if (collapsed) {
       root.innerHTML = `
-        <button type="button" class="pe-fab" id="peExpandDrawer" title="Open PoE Engine Trade Copilot">
+        <button type="button" class="pe-fab" id="peExpandDrawer" title="Click to open · Drag to move · Double-click to reset">
           <span class="pe-fab-dot"></span>
           <span>PoE Engine</span>
         </button>
       `;
-      root.querySelector("#peExpandDrawer")?.addEventListener("click", () => updateSettings({ drawerCollapsed: false }));
+      const fab = root.querySelector("#peExpandDrawer");
+      attachDrawerDrag(root, fab, { isFab: true });
+      fab?.addEventListener("click", () => updateSettings({ drawerCollapsed: false }));
+      applyDrawerPosition(root);
       return;
     }
 
@@ -681,7 +801,7 @@
               <div class="pe-slot-reason">${esc(s.reason)}</div>
               ${s.guideHint ? `<div class="pe-slot-guide">🎯 ${esc(s.guideHint)}</div>` : ""}
             </div>
-            <button type="button" class="pe-search-btn" data-pe-hunt-slot="${esc(s.slot)}">Search ↗</button>
+            <button type="button" class="pe-search-btn" data-pe-hunt-slot="${esc(s.slot)}" title="Search this slot (Ctrl+click or middle-click for new tab)">Search</button>
           </div>
         `).join("")
       : `<div class="pe-empty-box">No character loaded yet. Switch to <strong>Import</strong> to paste a PoB2 code, <code>pobb.in</code>, or <code>poe.ninja</code> URL — or visit <code>poeengine.com</code> to auto-sync.</div>`;
@@ -732,8 +852,9 @@
     const dealAmt = Number(state.settings.liveAlertMaxAmount ?? 10);
 
     root.innerHTML = `
-      <div class="pe-drawer-head">
+      <div class="pe-drawer-head" title="Drag to move · Double-click to reset position">
         <div class="pe-brand">
+          <span class="pe-drag-grip" aria-hidden="true">⋮⋮</span>
           <span class="pe-brand-gem">◆</span>
           <div>
             <div class="pe-brand-title">PoE Engine Trade Copilot</div>
@@ -861,10 +982,12 @@
     `;
 
     bindDrawerEvents(root);
+    applyDrawerPosition(root);
     updateDrawerSummary();
   }
 
   function bindDrawerEvents(root) {
+    attachDrawerDrag(root, root.querySelector(".pe-drawer-head"), { isFab: false });
     root.querySelector("#peCollapseDrawer")?.addEventListener("click", () => updateSettings({ drawerCollapsed: true }));
 
     root.querySelector("#peBuildSelect")?.addEventListener("change", async (e) => {
@@ -954,37 +1077,52 @@
       await updateSettings({ enforceMaxLevel: Boolean(e.target.checked) }, false);
     });
 
-    root.querySelectorAll("[data-pe-hunt-slot]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const slot = btn.getAttribute("data-pe-hunt-slot");
-        const charLvl = Number(state.activeBuild?.level || 0);
-        const isLeveling = charLvl > 0 && charLvl <= 60;
-        const priceCurrency = state.settings.hunterBudgetCurrency ?? (isLeveling ? "exalted" : "divine");
-        const maxPrice = priceCurrency === "any"
-          ? 0
-          : Math.max(1, Number(root.querySelector("#peBudgetAmt")?.value || state.settings.hunterBudgetAmount || 5));
-        const enforceLvl = state.settings.enforceMaxLevel !== false;
-        btn.disabled = true;
-        btn.textContent = "...";
-        try {
-          const resp = await safeSendMessage({
-            type: "BUILD_SLOT_SEARCH_URL",
-            slot,
-            league: detectLeagueFromPath(),
-            maxPrice,
-            priceCurrency,
-            enforceMaxLevel: enforceLvl,
-            mode: state.settings.mode,
-          });
-          if (resp?.ok && resp.url) {
+    const runSlotSearch = async (btn, openInNewTab) => {
+      const slot = btn.getAttribute("data-pe-hunt-slot");
+      const charLvl = Number(state.activeBuild?.level || 0);
+      const isLeveling = charLvl > 0 && charLvl <= 60;
+      const priceCurrency = state.settings.hunterBudgetCurrency ?? (isLeveling ? "exalted" : "divine");
+      const maxPrice = priceCurrency === "any"
+        ? 0
+        : Math.max(1, Number(root.querySelector("#peBudgetAmt")?.value || state.settings.hunterBudgetAmount || 5));
+      const enforceLvl = state.settings.enforceMaxLevel !== false;
+      btn.disabled = true;
+      btn.textContent = "...";
+      try {
+        const resp = await safeSendMessage({
+          type: "BUILD_SLOT_SEARCH_URL",
+          slot,
+          league: detectLeagueFromPath(),
+          maxPrice,
+          priceCurrency,
+          enforceMaxLevel: enforceLvl,
+          mode: state.settings.mode,
+        });
+        if (resp?.ok && resp.url) {
+          if (openInNewTab) {
             window.open(resp.url, "_blank", "noopener");
-          } else if (resp?.error) {
-            const el = document.getElementById("pe-scored-summary");
-            if (el) el.textContent = `⚠ ${resp.error}`;
+          } else {
+            window.location.assign(resp.url);
           }
-        } finally {
-          btn.disabled = false;
-          btn.textContent = "Search ↗";
+        } else if (resp?.error) {
+          const el = document.getElementById("pe-scored-summary");
+          if (el) el.textContent = `⚠ ${resp.error}`;
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Search";
+      }
+    };
+
+    root.querySelectorAll("[data-pe-hunt-slot]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        const newTab = Boolean(e.ctrlKey || e.metaKey || e.shiftKey);
+        runSlotSearch(btn, newTab);
+      });
+      btn.addEventListener("auxclick", (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          runSlotSearch(btn, true);
         }
       });
     });
@@ -1048,12 +1186,36 @@
     }
   });
 
-  // Refresh if user updates build from popup or poe.ninja in another tab
+  // Refresh if user updates build or scoring settings from popup or another tab
+  const SCORING_SETTING_KEYS = [
+    "mode", "combatSimTier", "exPerDivine", "chaosPerDivine",
+    "liveAlertMinPct", "liveAlertMaxAmount", "liveAlertCurrency",
+    "activeGuideId", "activeGuideStageIdx",
+  ];
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (contextDead || area !== "local") return;
-      if (changes.pe_trade_builds_v1 || changes.pe_trade_active_id_v1 || changes.pe_trade_settings_v1) {
+      if (changes.pe_trade_builds_v1 || changes.pe_trade_active_id_v1) {
         initState(true);
+        return;
+      }
+      if (changes.pe_trade_settings_v1) {
+        const prev = changes.pe_trade_settings_v1.oldValue || {};
+        const next = changes.pe_trade_settings_v1.newValue || {};
+        const scoringChanged = SCORING_SETTING_KEYS.some((k) => prev[k] !== next[k]);
+        if (scoringChanged) {
+          initState(true);
+        } else {
+          state.settings = { ...state.settings, ...next };
+          const root = document.getElementById("pe-trade-copilot");
+          if (root && !root.classList.contains("pe-is-dragging")) {
+            if (Boolean(prev.drawerCollapsed) !== Boolean(next.drawerCollapsed)) {
+              ensureDrawer();
+            } else {
+              applyDrawerPosition(root);
+            }
+          }
+        }
       }
     });
   } catch {}
