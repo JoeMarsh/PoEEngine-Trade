@@ -3,7 +3,7 @@
   "name": "PoE Engine Trade Copilot (PoE2)",
   "short_name": "PoE Engine Trade",
   "version": "0.1.0",
-  "description": "Instant local Rust WASM upgrade scores, build-breaker warnings, rune craft previews, and weakest-slot weighted searches on Path of Exile 2 Trade.",
+  "description": "Local Rust WASM upgrade scores, build-breaker warnings, rune craft previews & weakest-slot searches for Path of Exile 2 Trade.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

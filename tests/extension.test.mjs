@@ -134,6 +134,11 @@ async function getAccel() {
 test("manifest.json passes MV3, CSP, file existence, and zero-cookie privacy checks", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
   assert.equal(manifest.manifest_version, 3);
+  assert.ok(manifest.name.length <= 75, `manifest.name exceeds Chrome Web Store 75-char limit (${manifest.name.length})`);
+  assert.ok(
+    manifest.description.length <= 132,
+    `manifest.description exceeds Chrome Web Store 132-char limit (${manifest.description.length})`
+  );
   assert.ok(!manifest.permissions.includes("cookies"), "Extension must never request cookies permission");
   assert.ok(!manifest.host_permissions.includes("<all_urls>"), "Extension must never request <all_urls>");
   assert.match(manifest.content_security_policy.extension_pages, /wasm-unsafe-eval/);
