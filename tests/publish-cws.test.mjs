@@ -1,0 +1,282 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  formatItemErrors,
+  loadCwsEnv,
+  parseArgs,
+  parseDotEnv,
+  publishToCws,
+  verifyZipPackage,
+} from "../scripts/publish-cws.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const PUBLISH_SCRIPT = path.join(REPO_ROOT, "scripts", "publish-cws.mjs");
+const PACKAGE_SCRIPT = path.join(REPO_ROOT, "scripts", "package-zip.mjs");
+const EXT_MANIFEST = JSON.parse(
+  fs.readFileSync(path.join(REPO_ROOT, "extension", "manifest.json"), "utf8")
+);
+
+function buildTempZipCopy() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pe-cws-test-"));
+  const distZip = path.join(REPO_ROOT, "dist", `poeengine-trade-v${EXT_MANIFEST.version}.zip`);
+  if (!fs.existsSync(distZip)) {
+    execFileSync(process.execPath, [PACKAGE_SCRIPT], { cwd: REPO_ROOT, stdio: "pipe" });
+  }
+  const copyPath = path.join(tmpDir, `poeengine-trade-v${EXT_MANIFEST.version}.zip`);
+  fs.copyFileSync(distZip, copyPath);
+  return { tmpDir, zipPath: copyPath };
+}
+
+function cleanEnvWithoutCws() {
+  const env = { ...process.env };
+  delete env.CWS_EXTENSION_ID;
+  delete env.CWS_CLIENT_ID;
+  delete env.CWS_CLIENT_SECRET;
+  delete env.CWS_REFRESH_TOKEN;
+  return env;
+}
+
+test("publish-cws.mjs --dry-run validates zip and manifest without network or secrets", () => {
+  const { tmpDir, zipPath } = buildTempZipCopy();
+  const missingEnvFile = path.join(tmpDir, "nonexistent.env.cws");
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [PUBLISH_SCRIPT, "--dry-run", "--zip", zipPath, "--cws-env", missingEnvFile],
+      { cwd: REPO_ROOT, env: cleanEnvWithoutCws(), encoding: "utf8" }
+    );
+    assert.match(out, /Chrome Web Store publish dry-run/i);
+    assert.match(out, new RegExp(`v${EXT_MANIFEST.version.replace(/\./g, "\\.")}`));
+    assert.match(out, /Publish target:\s+default/);
+    assert.match(out, /chromewebstore\.googleapis\.com\/upload\/chromewebstore\/v1\.1\/items\//);
+    assert.match(out, /Missing env:\s+CWS_EXTENSION_ID, CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN/);
+
+    const outTesters = execFileSync(
+      process.execPath,
+      [
+        PUBLISH_SCRIPT,
+        "--dry-run",
+        "--publish-target",
+        "trustedTesters",
+        "--zip",
+        zipPath,
+        "--cws-env",
+        missingEnvFile,
+      ],
+      { cwd: REPO_ROOT, env: cleanEnvWithoutCws(), encoding: "utf8" }
+    );
+    assert.match(outTesters, /Publish target:\s+trustedTesters/);
+    assert.match(outTesters, /publishTarget=trustedTesters/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("publish-cws.mjs fails clearly on missing env vars and invalid CLI args without network calls", () => {
+  const { tmpDir, zipPath } = buildTempZipCopy();
+  const missingEnvFile = path.join(tmpDir, "nonexistent.env.cws");
+  try {
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [PUBLISH_SCRIPT, "--zip", zipPath, "--cws-env", missingEnvFile],
+          { cwd: REPO_ROOT, env: cleanEnvWithoutCws(), encoding: "utf8", stdio: "pipe" }
+        ),
+      (err) => {
+        assert.notEqual(err.status, 0);
+        const stderr = String(err.stderr || "");
+        assert.match(stderr, /Missing required Chrome Web Store environment variable/);
+        assert.match(stderr, /CWS_EXTENSION_ID/);
+        assert.match(stderr, /CWS_CLIENT_ID/);
+        assert.match(stderr, /CWS_CLIENT_SECRET/);
+        assert.match(stderr, /CWS_REFRESH_TOKEN/);
+        return true;
+      }
+    );
+
+    const partialEnv = {
+      ...cleanEnvWithoutCws(),
+      CWS_EXTENSION_ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      CWS_CLIENT_ID: "client-id-123",
+    };
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [PUBLISH_SCRIPT, "--zip", zipPath, "--cws-env", missingEnvFile],
+          { cwd: REPO_ROOT, env: partialEnv, encoding: "utf8", stdio: "pipe" }
+        ),
+      (err) => {
+        const stderr = String(err.stderr || "");
+        assert.doesNotMatch(stderr, /CWS_EXTENSION_ID/);
+        assert.doesNotMatch(stderr, /CWS_CLIENT_ID/);
+        assert.match(stderr, /CWS_CLIENT_SECRET/);
+        assert.match(stderr, /CWS_REFRESH_TOKEN/);
+        return true;
+      }
+    );
+
+    assert.throws(
+      () => parseArgs(["--publish-target", "invalidTarget"]),
+      /Invalid --publish-target/
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseDotEnv, loadCwsEnv, and verifyZipPackage handle local .env.cws precedence and bad zips", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pe-cws-env-"));
+  try {
+    const parsed = parseDotEnv(
+      [
+        "# comment line",
+        'CWS_EXTENSION_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+        "export CWS_CLIENT_ID='file-client-id'",
+        "CWS_CLIENT_SECRET=file-secret # inline comment",
+        "CWS_REFRESH_TOKEN=file-refresh",
+      ].join("\n")
+    );
+    assert.equal(parsed.CWS_EXTENSION_ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert.equal(parsed.CWS_CLIENT_ID, "file-client-id");
+    assert.equal(parsed.CWS_CLIENT_SECRET, "file-secret");
+    assert.equal(parsed.CWS_REFRESH_TOKEN, "file-refresh");
+
+    const envFile = path.join(tmpDir, ".env.cws");
+    fs.writeFileSync(
+      envFile,
+      [
+        "CWS_EXTENSION_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "CWS_CLIENT_ID=from-file",
+        "CWS_CLIENT_SECRET=secret-from-file",
+        "CWS_REFRESH_TOKEN=token-from-file",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const loaded = loadCwsEnv({ CWS_CLIENT_ID: "from-env" }, envFile);
+    assert.equal(loaded.missing.length, 0);
+    assert.equal(loaded.env.CWS_CLIENT_ID, "from-env");
+    assert.equal(loaded.env.CWS_EXTENSION_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    const fakeZip = path.join(tmpDir, "fake.zip");
+    fs.writeFileSync(fakeZip, Buffer.from("not a real zip archive at all"));
+    assert.throws(() => verifyZipPackage({ zipPath: fakeZip }), /valid ZIP header/);
+    assert.throws(
+      () => verifyZipPackage({ zipPath: path.join(tmpDir, "does-not-exist.zip") }),
+      /Release zip not found/
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("publishToCws exercises OAuth + upload + publish flow and surfaces HTTP/item errors with mocked fetch", async () => {
+  const { tmpDir, zipPath } = buildTempZipCopy();
+  const missingEnvFile = path.join(tmpDir, "nonexistent.env.cws");
+  const baseEnv = {
+    CWS_EXTENSION_ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    CWS_CLIENT_ID: "my-client-id",
+    CWS_CLIENT_SECRET: "super-secret-value-do-not-leak",
+    CWS_REFRESH_TOKEN: "super-refresh-token-do-not-leak",
+  };
+  const silentLog = { log() {} };
+
+  try {
+    // 1. Happy path with trustedTesters target
+    const calls = [];
+    const okFetch = async (url, init = {}) => {
+      calls.push({ url, method: init.method, headers: init.headers });
+      if (url.includes("oauth2.googleapis.com/token")) {
+        return new Response(JSON.stringify({ access_token: "tok_123" }), { status: 200 });
+      }
+      if (url.includes("/upload/chromewebstore/v1.1/items/")) {
+        assert.equal(init.method, "PUT");
+        assert.equal(init.headers["x-goog-api-version"], "2");
+        assert.equal(init.headers.Authorization, "Bearer tok_123");
+        return new Response(JSON.stringify({ uploadState: "SUCCESS" }), { status: 200 });
+      }
+      if (url.includes("/publish?publishTarget=trustedTesters")) {
+        assert.equal(init.method, "POST");
+        assert.equal(init.headers["x-goog-api-version"], "2");
+        return new Response(
+          JSON.stringify({ status: ["OK"], statusDetail: ["OK"] }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await publishToCws({
+      opts: parseArgs(["--publish-target", "trustedTesters", "--zip", zipPath, "--cws-env", missingEnvFile]),
+      baseEnv,
+      fetchImpl: okFetch,
+      logger: silentLog,
+    });
+    assert.equal(res.dryRun, false);
+    assert.equal(calls.length, 3);
+    assert.equal(res.uploadResult.uploadState, "SUCCESS");
+    assert.deepEqual(res.publishResult.status, ["OK"]);
+
+    // 2. OAuth failure reports HTTP status without leaking secrets
+    const badAuthFetch = async () =>
+      new Response(JSON.stringify({ error: "invalid_grant", error_description: "Token expired" }), {
+        status: 400,
+      });
+    await assert.rejects(
+      () =>
+        publishToCws({
+          opts: parseArgs(["--zip", zipPath, "--cws-env", missingEnvFile]),
+          baseEnv,
+          fetchImpl: badAuthFetch,
+          logger: silentLog,
+        }),
+      (err) => {
+        assert.match(err.message, /HTTP 400/);
+        assert.match(err.message, /invalid_grant: Token expired/);
+        assert.doesNotMatch(err.message, /super-secret-value-do-not-leak/);
+        assert.doesNotMatch(err.message, /super-refresh-token-do-not-leak/);
+        return true;
+      }
+    );
+
+    // 3. Upload FAILURE surfaces CWS itemError details clearly
+    const badUploadFetch = async (url) => {
+      if (url.includes("oauth2.googleapis.com/token")) {
+        return new Response(JSON.stringify({ access_token: "tok_123" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          uploadState: "FAILURE",
+          itemError: [{ error_code: "PKG_INVALID_VERSION_NUMBER", error_detail: "Version must be greater than published." }],
+        }),
+        { status: 200 }
+      );
+    };
+    await assert.rejects(
+      () =>
+        publishToCws({
+          opts: parseArgs(["--zip", zipPath, "--cws-env", missingEnvFile]),
+          baseEnv,
+          fetchImpl: badUploadFetch,
+          logger: silentLog,
+        }),
+      /uploadState=FAILURE: PKG_INVALID_VERSION_NUMBER: Version must be greater than published/
+    );
+
+    assert.equal(
+      formatItemErrors({ itemError: [{ error_code: "E1", error_detail: "bad" }] }),
+      "E1: bad"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,89 @@
+name: Publish to Chrome Web Store
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify and package without uploading to Chrome Web Store"
+        required: false
+        type: boolean
+        default: true
+      publish_target:
+        description: "Chrome Web Store publish target"
+        required: false
+        type: choice
+        default: "default"
+        options:
+          - default
+          - trustedTesters
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-cws
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify bundled WASM integrity and exports
+        run: node scripts/sync-wasm.mjs --verify-only
+
+      - name: Run unit & WASM integration tests
+        run: node --test tests/*.test.mjs
+
+      - name: Verify tag matches extension manifest version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          MANIFEST_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('extension/manifest.json', 'utf8')).version")"
+          PKG_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+          if [ "$TAG_VERSION" != "$MANIFEST_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match extension/manifest.json ($MANIFEST_VERSION)." >&2
+            exit 1
+          fi
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match package.json ($PKG_VERSION)." >&2
+            exit 1
+          fi
+          echo "Verified tag v$TAG_VERSION matches extension/manifest.json and package.json."
+
+      - name: Build release extension zip
+        run: node scripts/package-zip.mjs
+
+      - name: Upload extension zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: poeengine-trade-cws-package
+          path: dist/*.zip
+
+      - name: Publish to Chrome Web Store
+        shell: bash
+        env:
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          PUBLISH_TARGET: ${{ inputs.publish_target || 'default' }}
+        run: |
+          ARGS=(--publish-target "$PUBLISH_TARGET")
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" != "false" ]; then
+            ARGS+=(--dry-run)
+          fi
+          node scripts/publish-cws.mjs "${ARGS[@]}"
