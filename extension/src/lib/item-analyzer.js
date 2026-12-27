@@ -634,6 +634,7 @@ function inferItemClassFromApi(apiItem) {
   if (/\bspear\b/.test(base)) return "Spears";
   if (/\bflail\b/.test(base)) return "Flails";
   if (/\btalisman\b/.test(base)) return "Talismans";
+  if (/\btraps?\b|\btrap\s+tools?\b/.test(base)) return "Traps";
   if (/\bboots\b|\bgreaves\b|\bslippers\b|\bsandals\b|\bshoes\b/.test(base)) return "Boots";
   if (/\bgloves\b|\bgauntlets\b|\bmitts\b|\bbracers\b|\bwraps\b/.test(base)) return "Gloves";
   if (/\bhelm\b|\bhelmet\b|\bcrown\b|\bhood\b|\bmask\b|\bcirclet\b|\bcap\b|\btiara\b|\bvisage\b/.test(base)) return "Helmets";

@@ -95,6 +95,48 @@ async function probeWasm(buf) {
   return { wasmVersion, templateCount, hasCombatSim };
 }
 
+function readEngineVersionFromPyproject(pyprojectPath) {
+  if (!pyprojectPath || !fs.existsSync(pyprojectPath)) return null;
+  try {
+    const text = fs.readFileSync(pyprojectPath, "utf8");
+    let inProject = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith("[")) {
+        inProject = line === "[project]";
+        continue;
+      }
+      if (inProject) {
+        const m = /^version\s*=\s*["']([^"']+)["']/.exec(line);
+        if (m && m[1]) return m[1].trim();
+      }
+    }
+    const fallback = /^version\s*=\s*["']([^"']+)["']/m.exec(text);
+    return fallback?.[1]?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function findEngineVersionForLocal(local) {
+  if (local?.pyprojectPath) {
+    const v = readEngineVersionFromPyproject(local.pyprojectPath);
+    if (v) return v;
+  }
+  if (local?.wasmPath) {
+    let dir = path.dirname(path.resolve(local.wasmPath));
+    for (let depth = 0; depth < 6; depth++) {
+      const v = readEngineVersionFromPyproject(path.join(dir, "pyproject.toml"));
+      if (v) return v;
+      const next = path.dirname(dir);
+      if (next === dir) break;
+      dir = next;
+    }
+  }
+  const siblingPyproject = path.resolve(REPO_ROOT, "..", "Pathofexile2BuildEngine", "pyproject.toml");
+  return readEngineVersionFromPyproject(siblingPyproject);
+}
+
 function discoverLocalCandidate(explicitFrom) {
   const candidates = [];
   if (explicitFrom) {
@@ -114,10 +156,12 @@ function discoverLocalCandidate(explicitFrom) {
     }
   } else {
     const parent = path.resolve(REPO_ROOT, "..");
+    const enginePyproject = path.join(parent, "Pathofexile2BuildEngine", "pyproject.toml");
     candidates.push(
       {
         wasmPath: path.join(parent, "Pathofexile2BuildEngine", "native", "poe2_wasm", "dist", "poe2_accel.wasm"),
         manifestPath: path.join(parent, "Pathofexile2BuildEngine", "native", "poe2_wasm", "dist", "manifest.json"),
+        pyprojectPath: enginePyproject,
         sourceLabel: "sibling:Pathofexile2BuildEngine/native/poe2_wasm/dist",
       },
       {
@@ -128,11 +172,13 @@ function discoverLocalCandidate(explicitFrom) {
       {
         wasmPath: path.join(parent, "Pathofexile2BuildEngine", "site", "data", "wasm", "poe2_accel.wasm"),
         manifestPath: path.join(parent, "Pathofexile2BuildEngine", "site", "data", "wasm", "manifest.json"),
+        pyprojectPath: enginePyproject,
         sourceLabel: "sibling:Pathofexile2BuildEngine/site/data/wasm",
       },
       {
         wasmPath: path.join(parent, "Pathofexile2BuildEngine", "dist", "poe2_accel.wasm"),
         manifestPath: path.join(parent, "Pathofexile2BuildEngine", "dist", "manifest.json"),
+        pyprojectPath: enginePyproject,
         sourceLabel: "sibling:Pathofexile2BuildEngine/dist",
       }
     );
@@ -195,6 +241,7 @@ async function main() {
   let bytes;
   let sourceManifest = {};
   let sourceLabel = "";
+  let detectedEngineVersion = null;
 
   if (opts.remote) {
     ({ bytes, sourceManifest, sourceLabel } = await fetchRemote(opts.remoteUrl));
@@ -215,6 +262,9 @@ async function main() {
         } catch {
           sourceManifest = {};
         }
+      }
+      if (!sourceManifest.engineVersion) {
+        detectedEngineVersion = findEngineVersionForLocal(local);
       }
     }
   }
@@ -238,7 +288,7 @@ async function main() {
     wasmAbiVersion: probe.wasmVersion,
     templateCount: probe.templateCount,
     hasCombatSim: probe.hasCombatSim,
-    engineVersion: sourceManifest.engineVersion || "3.2.0",
+    engineVersion: sourceManifest.engineVersion || detectedEngineVersion || "3.4.0",
     treeVersion: sourceManifest.treeVersion || "1_0",
     pobChannel: sourceManifest.pobChannel || "preview",
     sourceVersion: sourceManifest.version || null,

@@ -6,13 +6,239 @@
 (() => {
   const DB_NAME = "poeengine_saved_builds_v1";
   const STORE_NAME = "snapshots";
+  const LS_FALLBACK_KEY = "poeengine_saved_snapshots_fallback_v1";
+
+  function normalizeVariantKey(raw) {
+    const key = String(raw || "").trim().toLowerCase();
+    if (key === "hardcore" || key === "hc") return "hardcore";
+    if (key === "softcore" || key === "sc") return "softcore";
+    if (key === "balanced") return "balanced";
+    return "";
+  }
+
+  function normalizePartnerMode(variantKey) {
+    return variantKey === "hardcore" ? "hardcore" : "softcore";
+  }
+
+  function nonEmptyArray(arr) {
+    return Array.isArray(arr) && arr.length > 0 ? arr : null;
+  }
+
+  function firstValidObject(candidates) {
+    for (const c of candidates) {
+      if (c && typeof c === "object" && !Array.isArray(c)) return c;
+    }
+    return null;
+  }
+
+  function firstNonEmptyString(candidates) {
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim()) return c.trim();
+    }
+    return "";
+  }
+
+  function getPartnerVariantRecord(exp, mode, partnerName) {
+    const partner = String(partnerName || "").trim();
+    if (!partner || !exp?.partnerVariants || typeof exp.partnerVariants !== "object") return null;
+    const maps = mode === "softcore"
+      ? [exp.partnerVariants.softcore, exp.partnerVariants.balanced]
+      : [exp.partnerVariants.hardcore];
+    const low = partner.toLowerCase();
+    for (const modeMap of maps) {
+      if (!modeMap || typeof modeMap !== "object") continue;
+      if (modeMap[partner] && typeof modeMap[partner] === "object") return modeMap[partner];
+      for (const [k, v] of Object.entries(modeMap)) {
+        if (v && typeof v === "object") {
+          if (k.toLowerCase() === low || String(v.comboPartner || "").trim().toLowerCase() === low) {
+            return v;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function firstPartnerVariantFallback(exp, mode) {
+    if (!exp?.partnerVariants || typeof exp.partnerVariants !== "object") return null;
+    const modes = mode === "hardcore"
+      ? ["hardcore", "softcore", "balanced"]
+      : ["softcore", "balanced", "hardcore"];
+    for (const m of modes) {
+      const modeMap = exp.partnerVariants[m];
+      if (!modeMap || typeof modeMap !== "object") continue;
+      for (const v of Object.values(modeMap)) {
+        if (v && typeof v === "object" && typeof v.pobCode === "string" && v.pobCode.trim()) {
+          return v;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolve PoB2 code, gearSlots, and levelingStages from a PoEEngine-Web saved snapshot,
+   * honoring real export keys (`variants.{balanced,softcore,hardcore}`, `routes.{softcore,hardcore}`,
+   * and `partnerVariants[mode][partner]` when an active partner/variant is present) with graceful
+   * fallback to top-level `exp.pobCode`, `exp.gearSlots`, and `exp.levelingStages`.
+   */
+  function resolvePoeEngineSavedExport(rec) {
+    const exp = rec?.exportData && typeof rec.exportData === "object" ? rec.exportData : {};
+    const b = rec?.build && typeof rec.build === "object" ? rec.build : {};
+
+    const explicitVariant = normalizeVariantKey(
+      rec?.activeVariant ||
+      rec?.variant ||
+      exp.routeVariant ||
+      exp.activeVariant ||
+      b.optimizerPlaystyle ||
+      b.activeVariant ||
+      b.variant
+    );
+    const mode = normalizePartnerMode(explicitVariant || "softcore");
+    const activePartner = String(
+      rec?.activePartner ||
+      rec?.partner ||
+      exp.activePartner ||
+      b.activePartner ||
+      ""
+    ).trim();
+
+    const routes = exp.routes && typeof exp.routes === "object" ? exp.routes : null;
+    const variants = exp.variants && typeof exp.variants === "object" ? exp.variants : null;
+
+    const activeRoute = routes
+      ? firstValidObject([routes[mode], explicitVariant ? routes[explicitVariant] : null])
+      : null;
+    const fallbackRoute = routes
+      ? firstValidObject([routes.softcore, routes.balanced, routes.hardcore])
+      : null;
+
+    const orderedVariants = explicitVariant === "hardcore"
+      ? [variants?.hardcore, variants?.balanced, variants?.softcore]
+      : explicitVariant === "softcore"
+        ? [variants?.softcore, variants?.balanced, variants?.hardcore]
+        : [variants?.balanced, variants?.softcore, variants?.hardcore];
+    const validOrderedVariants = orderedVariants.filter((v) => v && typeof v === "object" && !Array.isArray(v));
+    const activeVariantRec = explicitVariant
+      ? firstValidObject([variants?.[explicitVariant], variants?.[mode]])
+      : null;
+    const fallbackVariantRec = validOrderedVariants[0] || null;
+
+    const partnerRec = activePartner
+      ? (getPartnerVariantRecord(exp, mode, activePartner) ||
+         (activeRoute ? getPartnerVariantRecord(activeRoute, mode, activePartner) : null))
+      : null;
+
+    const pobCode = firstNonEmptyString([
+      partnerRec?.pobCode,
+      ...(explicitVariant ? [activeVariantRec?.pobCode, activeRoute?.pobCode] : []),
+      activeRoute?.pobCode,
+      exp.pobCode,
+      ...validOrderedVariants.map((v) => v.pobCode),
+      fallbackRoute?.pobCode,
+      firstPartnerVariantFallback(exp, mode)?.pobCode,
+    ]);
+
+    const gearSlots =
+      nonEmptyArray(partnerRec?.gearSlots) ||
+      nonEmptyArray(activeRoute?.gearSlots) ||
+      (explicitVariant ? nonEmptyArray(activeVariantRec?.gearSlots) : null) ||
+      nonEmptyArray(exp.gearSlots) ||
+      validOrderedVariants.map((v) => nonEmptyArray(v.gearSlots)).find(Boolean) ||
+      nonEmptyArray(fallbackRoute?.gearSlots) ||
+      [];
+
+    const levelingStages =
+      nonEmptyArray(partnerRec?.levelingStages) ||
+      nonEmptyArray(activeRoute?.levelingStages) ||
+      (explicitVariant ? nonEmptyArray(activeVariantRec?.levelingStages) : null) ||
+      nonEmptyArray(exp.levelingStages) ||
+      validOrderedVariants.map((v) => nonEmptyArray(v.levelingStages)).find(Boolean) ||
+      nonEmptyArray(fallbackRoute?.levelingStages) ||
+      [];
+
+    return {
+      pobCode,
+      gearSlots,
+      levelingStages,
+      mode,
+      variant: explicitVariant || mode,
+      partner: partnerRec?.comboPartner || (partnerRec ? activePartner : ""),
+      explicitVariantRecord: partnerRec || activeVariantRec || null,
+      variantRecord: partnerRec || activeVariantRec || fallbackVariantRec || null,
+    };
+  }
+
+  function buildSyncPayloadItem(rec, origin = "") {
+    const resolved = resolvePoeEngineSavedExport(rec);
+    if (!resolved.pobCode) return null;
+    const b = rec?.build && typeof rec.build === "object" ? rec.build : {};
+    const explicitRec = resolved.explicitVariantRecord;
+    const fallbackRec = resolved.variantRecord;
+    const baseName = b.title || b.name || `${b.ascendancy || "PoE2"} ${b.mainSkill || ""}`.trim();
+    const partnerSuffix =
+      resolved.partner && !String(baseName).toLowerCase().includes(resolved.partner.toLowerCase())
+        ? ` (${resolved.partner})`
+        : "";
+
+    return {
+      id: String(rec.savedId || b.id || ""),
+      name: `${baseName}${partnerSuffix}`,
+      ascendancy: b.ascendancy || "",
+      mainSkill: b.mainSkill || "",
+      pobCode: resolved.pobCode,
+      sourceUrl: origin || (typeof window !== "undefined" ? window.location.origin : "https://poeengine.com"),
+      savedRecord: {
+        savedId: rec.savedId,
+        activeVariant: resolved.variant,
+        ...(resolved.partner ? { activePartner: resolved.partner } : {}),
+        build: {
+          id: b.id,
+          title: b.title,
+          name: b.name,
+          ascendancy: b.ascendancy,
+          mainSkill: b.mainSkill,
+          weaponType: b.weaponType,
+          charLevel: b.charLevel,
+          life: explicitRec?.life ?? b.life ?? fallbackRec?.life,
+          es: explicitRec?.es ?? b.es ?? fallbackRec?.es,
+        },
+        exportData: {
+          gearSlots: resolved.gearSlots,
+          levelingStages: resolved.levelingStages.map((st) => ({
+            stage: st.stage,
+            level: st.level,
+            label: st.label,
+            skill: st.skill,
+            life: st.life,
+            es: st.es,
+            gearSlots: Array.isArray(st.gearSlots) ? st.gearSlots : [],
+            tradeEarlyUniques: Array.isArray(st.tradeEarlyUniques) ? st.tradeEarlyUniques : [],
+          })),
+        },
+      },
+    };
+  }
+
+  function readFallbackSnapshots() {
+    try {
+      if (typeof localStorage === "undefined") return [];
+      const raw = localStorage.getItem(LS_FALLBACK_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? Object.values(parsed) : [];
+    } catch {
+      return [];
+    }
+  }
 
   function readSavedSnapshots() {
     return new Promise((resolve) => {
-      if (typeof indexedDB === "undefined") return resolve([]);
+      if (typeof indexedDB === "undefined") return resolve(readFallbackSnapshots());
       try {
         const req = indexedDB.open(DB_NAME, 1);
-        req.onerror = () => resolve([]);
+        req.onerror = () => resolve(readFallbackSnapshots());
         req.onupgradeneeded = () => {
           // Do not create schema on an empty site visit — abort cleanly
           try {
@@ -23,7 +249,7 @@
           const db = req.result;
           if (!db.objectStoreNames.contains(STORE_NAME)) {
             db.close();
-            return resolve([]);
+            return resolve(readFallbackSnapshots());
           }
           try {
             const tx = db.transaction(STORE_NAME, "readonly");
@@ -31,19 +257,19 @@
             getAll.onsuccess = () => {
               const rows = Array.isArray(getAll.result) ? getAll.result : [];
               db.close();
-              resolve(rows);
+              resolve(rows.length ? rows : readFallbackSnapshots());
             };
             getAll.onerror = () => {
               db.close();
-              resolve([]);
+              resolve(readFallbackSnapshots());
             };
           } catch {
             db.close();
-            resolve([]);
+            resolve(readFallbackSnapshots());
           }
         };
       } catch {
-        resolve([]);
+        resolve(readFallbackSnapshots());
       }
     });
   }
@@ -57,47 +283,8 @@
       rows.sort((a, b) => String(b.savedAt || "").localeCompare(String(a.savedAt || "")));
 
       for (const rec of rows.slice(0, 6)) {
-        const exp = rec?.exportData || {};
-        const pobCode = exp.pobCode || exp.variants?.endgame?.pobCode || "";
-        if (!pobCode) continue;
-        const b = rec.build || {};
-        payload.push({
-          id: String(rec.savedId || b.id || ""),
-          name: b.title || b.name || `${b.ascendancy || "PoE2"} ${b.mainSkill || ""}`.trim(),
-          ascendancy: b.ascendancy || "",
-          mainSkill: b.mainSkill || "",
-          pobCode,
-          sourceUrl: window.location.origin,
-          savedRecord: {
-            savedId: rec.savedId,
-            build: {
-              id: b.id,
-              title: b.title,
-              name: b.name,
-              ascendancy: b.ascendancy,
-              mainSkill: b.mainSkill,
-              weaponType: b.weaponType,
-              charLevel: b.charLevel,
-              life: b.life,
-              es: b.es,
-            },
-            exportData: {
-              gearSlots: Array.isArray(exp.gearSlots) ? exp.gearSlots : [],
-              levelingStages: Array.isArray(exp.levelingStages)
-                ? exp.levelingStages.map((st) => ({
-                    stage: st.stage,
-                    level: st.level,
-                    label: st.label,
-                    skill: st.skill,
-                    life: st.life,
-                    es: st.es,
-                    gearSlots: Array.isArray(st.gearSlots) ? st.gearSlots : [],
-                    tradeEarlyUniques: Array.isArray(st.tradeEarlyUniques) ? st.tradeEarlyUniques : [],
-                  }))
-                : [],
-            },
-          },
-        });
+        const item = buildSyncPayloadItem(rec, window.location.origin);
+        if (item) payload.push(item);
       }
 
       if (payload.length || league) {
@@ -143,6 +330,13 @@
     }
   }
 
-  setTimeout(syncBuilds, 1200);
-  checkDeepLinkPrefill();
+  if (typeof globalThis !== "undefined" && typeof globalThis.__PE_TEST_HOOK__ === "function") {
+    globalThis.__PE_TEST_HOOK__({
+      resolvePoeEngineSavedExport,
+      buildSyncPayloadItem,
+    });
+  } else {
+    setTimeout(syncBuilds, 1200);
+    checkDeepLinkPrefill();
+  }
 })();

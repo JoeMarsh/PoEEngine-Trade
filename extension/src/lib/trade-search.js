@@ -79,6 +79,7 @@ export function inferTradeCategory(slotName, parsedItem) {
   if (/spear/.test(combined)) return "weapon.spear";
   if (/flail/.test(combined)) return "weapon.flail";
   if (/talisman/.test(combined)) return "weapon.talisman";
+  if (/\btrap(?:s|\s+tools?)?\b/.test(combined)) return "weapon.trap";
   if (/two hand mace/.test(combined)) return "weapon.twomace";
   if (/mace/.test(combined)) return "weapon.onemace";
   if (/two hand sword/.test(combined)) return "weapon.twosword";

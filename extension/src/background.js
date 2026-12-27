@@ -316,7 +316,7 @@ async function handleGetState() {
       version: accel.version,
       templateCount: accel.templateCount,
       hasCombatSim: Boolean(accel.hasCombatSim),
-      engineVersion: wasmMetaCache?.engineVersion || "3.2.0",
+      engineVersion: wasmMetaCache?.engineVersion || "3.4.0",
       accelSha256: wasmMetaCache?.accelSha256 || "",
     },
   };

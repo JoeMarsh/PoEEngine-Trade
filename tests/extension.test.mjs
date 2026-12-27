@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import { instantiateWasmAccel } from "../extension/src/lib/wasm-accel.js";
 import {
@@ -23,6 +24,7 @@ import {
 import {
   buildUpgradeSearchUrl,
   decodeTrade2Query,
+  inferTradeCategory,
   rankSlotsForUpgrade,
 } from "../extension/src/lib/trade-search.js";
 import {
@@ -157,12 +159,16 @@ test("manifest.json passes MV3, CSP, file existence, and zero-cookie privacy che
     assert.ok(fs.existsSync(path.join(EXT_DIR, rel)), `Missing file referenced in manifest: ${rel}`);
   }
 
-  // Verify bundled WASM matches wasm-manifest.json SHA-256
+  // Verify bundled WASM matches wasm-manifest.json SHA-256 and engine metadata
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+  assert.equal(manifest.version, pkg.version);
   const wasmBytes = fs.readFileSync(path.join(EXT_DIR, "wasm", "poe2_accel.wasm"));
   const wasmManifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "wasm", "wasm-manifest.json"), "utf8"));
   const actualSha = crypto.createHash("sha256").update(wasmBytes).digest("hex");
   assert.equal(actualSha, wasmManifest.accelSha256);
   assert.equal(wasmBytes.length, wasmManifest.accelBytes);
+  assert.equal(wasmManifest.engineVersion, "3.4.0");
+  assert.ok(wasmManifest.templateCount >= 5335, `Expected >= 5335 WASM templates, got ${wasmManifest.templateCount}`);
 });
 
 test("PoB2 share code round-trip extracts ascendancy, skills, overcap resists, attributes, and slots", async () => {
@@ -1099,4 +1105,265 @@ test("PoB2 XML {range:...}(min-max) + <ModRange> parses exact DPS/mods, and Weap
   assert.equal(eval2h.ok, true);
   assert.equal(eval2h.matchedSlot, "Weapon 1", `Expected 2H Mace to match Weapon 1, got ${eval2h.matchedSlot}`);
   assert.ok(eval2h.dpsPct < -20, `Expected downgrade vs 71 DPS Forge Maul, got ${eval2h.dpsPct}%`);
+});
+
+test("PoE2 1.0 Trap / Trap Tool maps to weapon.trap, infers Traps item class, and evaluates Trap upgrades", async () => {
+  // Category mapping for Trap / Trap Tool variants + non-trap negative checks
+  assert.equal(
+    inferTradeCategory("Weapon 1", { item_class: "Traps", item_type: "Trap", base_name: "Heavy Trap" }),
+    "weapon.trap"
+  );
+  assert.equal(
+    inferTradeCategory("Weapon 1", { item_class: "Trap Tools", item_type: "Trap Tool", base_name: "Basket Trap" }),
+    "weapon.trap"
+  );
+  assert.equal(inferTradeCategory("Weapon 1", { base_name: "Clay Trap" }), "weapon.trap");
+  assert.equal(inferTradeCategory("Weapon 1", { base_name: "Leather Strap" }), null);
+  assert.equal(inferTradeCategory("Boots", { base_name: "Strapped Boots" }), "armour.boots");
+
+  // inferItemClassFromApi fallback when PoE2 API properties omit the bare item-class header
+  const apiTrap = {
+    id: "trap_upgrade",
+    listing: { price: { amount: 2, currency: "divine" } },
+    item: {
+      frameType: 2,
+      name: "Fang Snare",
+      typeLine: "Heavy Trap",
+      baseType: "Heavy Trap",
+      ilvl: 82,
+      properties: [
+        { name: "Physical Damage", values: [["95-175", 1]] },
+        { name: "Critical Hit Chance", values: [["10.00%", 0]] },
+        { name: "Attacks per Second", values: [["1.90", 1]] },
+      ],
+      explicitMods: [
+        "120% increased Physical Damage",
+        "Adds 18 to 34 Physical Damage",
+        "14% increased Attack Speed",
+      ],
+    },
+  };
+  const trapText = tradeApiItemToText(apiTrap.item);
+  assert.match(trapText, /^Item Class: Traps/m);
+
+  // Full WASM ranking, Trade2 search URL encoding, and listing evaluation for a Trap build
+  const accel = await getAccel();
+  assert.ok(accel.templateCount >= 5335, `Expected >= 5335 templates, got ${accel.templateCount}`);
+
+  const trapXml = SAMPLE_POB_XML
+    .replace("Item Class: Crossbows", "Item Class: Traps")
+    .replace("Storm Bite", "Old Snare")
+    .replace("Dyad Crossbow", "Heavy Trap")
+    .replace("Physical Damage: 85-175 (augmented)", "Physical Damage: 55-95 (augmented)")
+    .replace("Critical Hit Chance: 5.00%", "Critical Hit Chance: 10.00%")
+    .replace("Attacks per Second: 1.65 (augmented)", "Attacks per Second: 1.65 (augmented)")
+    .replace("110% increased Physical Damage", "50% increased Physical Damage")
+    .replace("Adds 18 to 32 Physical Damage", "")
+    .replace("12% increased Attack Speed", "");
+
+  const trapProfile = await buildProfileFromPob(trapXml);
+  const ranked = rankSlotsForUpgrade(accel, trapProfile);
+  const w1 = ranked.find((r) => r.slot === "Weapon 1");
+  assert.ok(w1, "Expected Trap Weapon 1 in slot rankings");
+  assert.equal(w1.category, "weapon.trap");
+
+  const search = await buildUpgradeSearchUrl(w1, trapProfile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 3,
+    priceCurrency: "divine",
+  });
+  const decoded = await decodeTrade2Query(search.slug);
+  assert.equal(decoded.filters.type_filters.filters.category.option, "weapon.trap");
+
+  const evalTrap = evaluateListingForBuild(accel, apiTrap, trapProfile, { mode: "dps" });
+  assert.equal(evalTrap.ok, true);
+  assert.equal(evalTrap.matchedSlot, "Weapon 1");
+  assert.equal(evalTrap.weaponPreview.active, true);
+  assert.ok(evalTrap.dpsPct > 25, `Expected clear DPS upgrade for stronger Heavy Trap, got ${evalTrap.dpsPct}%`);
+  assert.equal(evalTrap.unrecognizedLines.length, 0);
+});
+
+test("poeengine.com Saved Build sync resolves real variants, routes, 1b partnerVariants, and top-level fallbacks", () => {
+  const scriptSrc = fs.readFileSync(path.join(EXT_DIR, "src", "content-poeengine.js"), "utf8");
+  let exported = null;
+  const sandbox = {
+    URLSearchParams,
+    __PE_TEST_HOOK__: (api) => {
+      exported = api;
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(scriptSrc, sandbox, { filename: "content-poeengine.js" });
+  assert.ok(exported?.resolvePoeEngineSavedExport && exported?.buildSyncPayloadItem);
+  const { resolvePoeEngineSavedExport, buildSyncPayloadItem } = exported;
+
+  // 1. Standard top-level export with real variants metadata flags (`hc_viable`, `hcEvidenceVariant`)
+  const topLevelRec = {
+    savedId: "1b_abyssal_lich_arc",
+    build: { id: "1b_abyssal_lich_arc", title: "Abyssal Lich Arc", ascendancy: "Abyssal Lich", mainSkill: "Arc", life: 1900, es: 4200 },
+    exportData: {
+      pobCode: "TOP_LEVEL_POB",
+      gearSlots: [{ slot: "Weapon 1", name: "Top Wand", base: "Dueling Wand", rarity: "RARE" }],
+      levelingStages: [{ stage: 1, level: 85, label: "Endgame", skill: "Arc", gearSlots: [] }],
+      variants: {
+        softcore: { pobCode: "SC_VARIANT_POB", life: 1900, es: 4200 },
+        balanced: { pobCode: "BAL_VARIANT_POB", life: 1900, es: 4200 },
+        hardcore: { pobCode: "HC_VARIANT_POB", life: 2400, es: 5400 },
+        hc_viable: true,
+        hcEvidenceVariant: "hardcore",
+      },
+    },
+  };
+  const topResolved = resolvePoeEngineSavedExport(topLevelRec);
+  assert.equal(topResolved.pobCode, "TOP_LEVEL_POB");
+  assert.equal(topResolved.gearSlots[0].name, "Top Wand");
+  assert.equal(topResolved.levelingStages.length, 1);
+
+  // Explicit hardcore activeVariant switches to variants.hardcore.pobCode and hardcore life/es
+  const hcExplicitItem = buildSyncPayloadItem({ ...topLevelRec, activeVariant: "hardcore" }, "https://poeengine.com");
+  assert.equal(hcExplicitItem.pobCode, "HC_VARIANT_POB");
+  assert.equal(hcExplicitItem.savedRecord.activeVariant, "hardcore");
+  assert.equal(hcExplicitItem.savedRecord.build.life, 2400);
+  assert.equal(hcExplicitItem.savedRecord.build.es, 5400);
+
+  // 2. Variant-only exports (no top-level pobCode, no nonexistent variants.endgame)
+  const balOnly = resolvePoeEngineSavedExport({
+    savedId: "bal_only",
+    build: { id: "bal_only", ascendancy: "Stormweaver", mainSkill: "Spark" },
+    exportData: {
+      variants: {
+        balanced: { pobCode: "BALANCED_ONLY_CODE" },
+        softcore: { pobCode: "SOFTCORE_CODE" },
+        hardcore: { pobCode: "HARDCORE_CODE" },
+      },
+    },
+  });
+  assert.equal(balOnly.pobCode, "BALANCED_ONLY_CODE");
+
+  const scOnly = resolvePoeEngineSavedExport({
+    savedId: "sc_only",
+    build: { id: "sc_only" },
+    exportData: {
+      variants: {
+        softcore: { pobCode: "SOFTCORE_ONLY_CODE" },
+        hardcore: { pobCode: "HARDCORE_CODE" },
+      },
+    },
+  });
+  assert.equal(scOnly.pobCode, "SOFTCORE_ONLY_CODE");
+
+  const hcOnly = resolvePoeEngineSavedExport({
+    savedId: "hc_only",
+    build: { id: "hc_only" },
+    exportData: {
+      variants: {
+        hardcore: { pobCode: "HARDCORE_ONLY_CODE" },
+      },
+    },
+  });
+  assert.equal(hcOnly.pobCode, "HARDCORE_ONLY_CODE");
+
+  // 3. Route-keyed exports (`routes.softcore` / `routes.hardcore`)
+  const routedRec = {
+    savedId: "routed_build",
+    build: { id: "routed_build", title: "Routed Titan", ascendancy: "Titan", mainSkill: "Earthquake" },
+    exportData: {
+      pobCode: "BASE_POB",
+      gearSlots: [{ slot: "Weapon 1", name: "Base Maul", base: "Forge Maul", rarity: "RARE" }],
+      levelingStages: [{ stage: 1, level: 20, label: "Base Stage", skill: "Earthquake", gearSlots: [] }],
+      routes: {
+        softcore: {
+          pobCode: "ROUTE_SC_POB",
+          gearSlots: [{ slot: "Weapon 1", name: "SC Route Maul", base: "Forge Maul", rarity: "RARE" }],
+          levelingStages: [{ stage: 1, level: 30, label: "SC Route Stage", skill: "Earthquake", gearSlots: [] }],
+        },
+        hardcore: {
+          pobCode: "ROUTE_HC_POB",
+          gearSlots: [{ slot: "Weapon 1", name: "HC Route Shield", base: "Tower Shield", rarity: "RARE" }],
+          levelingStages: [{ stage: 1, level: 30, label: "HC Route Stage", skill: "Earthquake", gearSlots: [] }],
+        },
+      },
+    },
+  };
+  const scRoute = resolvePoeEngineSavedExport(routedRec);
+  assert.equal(scRoute.pobCode, "ROUTE_SC_POB");
+  assert.equal(scRoute.gearSlots[0].name, "SC Route Maul");
+  assert.equal(scRoute.levelingStages[0].label, "SC Route Stage");
+
+  const hcRoute = resolvePoeEngineSavedExport({ ...routedRec, activeVariant: "hardcore" });
+  assert.equal(hcRoute.pobCode, "ROUTE_HC_POB");
+  assert.equal(hcRoute.gearSlots[0].name, "HC Route Shield");
+  assert.equal(hcRoute.levelingStages[0].label, "HC Route Stage");
+
+  // 4. `1b` / combo `partnerVariants[mode][partner]` extraction + guide handoff
+  const partnerRec = {
+    savedId: "smith_of_kitava_shield_wall",
+    activeVariant: "balanced",
+    activePartner: "sunder",
+    build: {
+      id: "smith_of_kitava_shield_wall",
+      title: "Smith of Kitava Shield Wall",
+      ascendancy: "Smith of Kitava",
+      mainSkill: "Shield Wall",
+    },
+    exportData: {
+      pobCode: "EQ_CODE_SC",
+      gearSlots: [{ slot: "Weapon 2", name: "EQ Shield", base: "Tower Shield", rarity: "RARE" }],
+      levelingStages: [{ stage: 1, level: 65, label: "EQ Stage 1", skill: "Shield Wall", gearSlots: [] }],
+      variants: {
+        balanced: { comboPartner: "Earthquake", pobCode: "EQ_CODE_SC" },
+        softcore: { comboPartner: "Earthquake", pobCode: "EQ_CODE_SC" },
+        hardcore: { comboPartner: "Earthquake", pobCode: "EQ_CODE_HC" },
+      },
+      partnerVariants: {
+        softcore: {
+          Sunder: {
+            comboPartner: "Sunder",
+            pobCode: "SUNDER_CODE_SC",
+            gearSlots: [{ slot: "Weapon 2", name: "Sunder SC Shield", base: "Tower Shield", rarity: "RARE" }],
+            levelingStages: [
+              {
+                stage: 1,
+                level: 70,
+                label: "Sunder SC Stage 1",
+                skill: "Shield Wall",
+                gearSlots: [{ slot: "Weapon 1", name: "Sunder Trap", base: "Heavy Trap", rarity: "RARE" }],
+              },
+            ],
+          },
+        },
+        hardcore: {
+          Sunder: {
+            comboPartner: "Sunder",
+            pobCode: "SUNDER_CODE_HC",
+            life: 4800,
+          },
+        },
+      },
+    },
+  };
+
+  const scPartnerItem = buildSyncPayloadItem(partnerRec, "https://poeengine.com");
+  assert.equal(scPartnerItem.pobCode, "SUNDER_CODE_SC");
+  assert.equal(scPartnerItem.name, "Smith of Kitava Shield Wall (Sunder)");
+  assert.equal(scPartnerItem.savedRecord.activePartner, "Sunder");
+  assert.equal(scPartnerItem.savedRecord.exportData.gearSlots[0].name, "Sunder SC Shield");
+  assert.equal(scPartnerItem.savedRecord.exportData.levelingStages[0].label, "Sunder SC Stage 1");
+
+  // Verify the synced savedRecord cleanly builds a Target Guide (including weapon.trap stage slot)
+  const guide = extractTargetGuideFromPoeEngine(scPartnerItem.savedRecord);
+  assert.equal(guide.stages.length, 1);
+  assert.equal(guide.stages[0].label, "Sunder SC Stage 1");
+  assert.equal(guide.stages[0].gearSlots[0].category, "weapon.trap");
+
+  // Hardcore partner variant with only pobCode/life overrides keeps graceful fallback to top-level gearSlots & levelingStages
+  const hcPartnerItem = buildSyncPayloadItem(
+    { ...partnerRec, activeVariant: "hardcore", activePartner: "Sunder" },
+    "https://poeengine.com"
+  );
+  assert.equal(hcPartnerItem.pobCode, "SUNDER_CODE_HC");
+  assert.equal(hcPartnerItem.savedRecord.activeVariant, "hardcore");
+  assert.equal(hcPartnerItem.savedRecord.build.life, 4800);
+  assert.equal(hcPartnerItem.savedRecord.exportData.gearSlots[0].name, "EQ Shield");
+  assert.equal(hcPartnerItem.savedRecord.exportData.levelingStages[0].label, "EQ Stage 1");
 });
