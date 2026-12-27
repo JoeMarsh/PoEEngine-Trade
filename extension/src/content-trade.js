@@ -526,8 +526,13 @@
     const guideTag = res.guideMatch
       ? `<span class="pe-pill ${res.guideMatch.status === "off_weapon" ? "pe-pill-warn" : "pe-pill-guide"}" title="${esc(res.guideMatch.detail)}">${esc(res.guideMatch.label)}</span>`
       : "";
+    const formatSlotLabel = (slotName) => {
+      if (slotName === "Weapon 1 Swap") return "Set II Weapon";
+      if (slotName === "Weapon 2 Swap") return "Set II Offhand";
+      return slotName;
+    };
     const slotTag = res.matchedSlot
-      ? `<span class="pe-pill pe-pill-slot">vs ${esc(res.matchedSlot)}</span>`
+      ? `<span class="pe-pill pe-pill-slot">vs ${esc(formatSlotLabel(res.matchedSlot))}</span>`
       : `<span class="pe-pill pe-pill-slot">Baseline</span>`;
 
     const dpsTone = res.dpsPct > 0.4 ? "pe-pos" : (res.dpsPct < -0.4 ? "pe-neg" : "pe-neu");
@@ -1015,18 +1020,23 @@
       `<option value="__swap_poeninja__">+ Switch character on poe.ninja ↗</option>`,
     ].join("");
 
+    const fmtSlotOpt = (slotName) => {
+      if (slotName === "Weapon 1 Swap") return "Set II Weapon";
+      if (slotName === "Weapon 2 Swap") return "Set II Offhand";
+      return slotName;
+    };
     const slotOptions = [
       `<option value="">Auto-detect slot</option>`,
-      ...((b?.equippedSlots || []).map((s) => `<option value="${esc(s.slot)}" ${forcedSlot === s.slot ? "selected" : ""}>Force: ${esc(s.slot)}</option>`)),
+      ...((b?.equippedSlots || []).map((s) => `<option value="${esc(s.slot)}" ${forcedSlot === s.slot ? "selected" : ""}>Force: ${esc(fmtSlotOpt(s.slot))}</option>`)),
     ].join("");
 
     const hunterListHtml = b
-      ? (state.slotRankings || []).slice(0, 8).map((s, idx) => `
+      ? (state.slotRankings || []).slice(0, 10).map((s, idx) => `
           <div class="pe-slot-row">
             <div class="pe-slot-info">
               <div class="pe-slot-title">
                 <span class="pe-slot-rank">#${idx + 1}</span>
-                <strong>${esc(s.slot)}</strong>
+                <strong>${esc(s.displaySlot || fmtSlotOpt(s.slot))}</strong>
                 <span class="pe-slot-item">${esc(s.name)}</span>
               </div>
               <div class="pe-slot-reason">${esc(s.reason)}</div>

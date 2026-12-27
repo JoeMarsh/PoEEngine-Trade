@@ -949,3 +949,154 @@ test("Deal Score prefers +40%/1Ex over +45%/5Ex and +4%/1Transmute, and Weakest-
   const rWeight = rDecoded.stats.find((s) => s.type === "weight");
   assert.ok(rWeight?.value?.min >= 20, `Expected meaningful weighted sum floor >=20 on Ring 1, got ${rWeight?.value?.min}`);
 });
+
+test("PoB2 XML {range:...}(min-max) + <ModRange> parses exact DPS/mods, and Weapon Set II matches by weapon class", async () => {
+  const accel = await getAccel();
+  const maulRaw = [
+    "Rarity: RARE",
+    "Test Knell",
+    "Forge Maul",
+    "Crafted: true",
+    "Item Level: 15",
+    "Quality: 12",
+    "LevelReq: 11",
+    "Implicits: 1",
+    "{tags:physical}Crushes Enemies on Hit",
+    "{tags:physical_damage,damage,physical,attack}{prefix}{range:0.571429}(50-64)% increased Physical Damage",
+    "{tags:elemental_damage,damage,elemental,fire,attack}{prefix}Adds 4 to 5 Fire Damage",
+    "{tags:elemental_damage,damage,elemental,cold,attack}{prefix}{range:1}Adds (5-8) to (8-13) Cold Damage",
+    "{tags:attack,speed}{suffix}{range:0}(5-7)% increased Attack Speed",
+    "{tags:attribute}{suffix}{range:0.666667}+(9-12) to Strength",
+    '\t\t<ModRange id="1" range="0.5"/>',
+    '\t\t<ModRange id="2" range="0.571429"/>',
+    '\t\t<ModRange id="3" range="0.5"/>',
+    '\t\t<ModRange id="4" range="1"/>',
+    '\t\t<ModRange id="5" range="0"/>',
+    '\t\t<ModRange id="6" range="0.666667"/>',
+  ].join("\n");
+
+  const swapHammerRaw = [
+    "Rarity: RARE",
+    "Test Hammer",
+    "Smithing Hammer",
+    "Item Level: 7",
+    "Quality: 0",
+    "LevelReq: 4",
+    "Implicits: 0",
+    "{tags:physical_damage}{prefix}{range:0.666667}(40-49)% increased Physical Damage",
+    "{tags:elemental_damage}{prefix}Adds 1 to 4 Cold Damage",
+    "{tags:attack,speed}{suffix}{range:0.5}(5-7)% increased Attack Speed",
+    '\t\t<ModRange id="1" range="0.666667"/>',
+  ].join("\n");
+
+  const swapShieldRaw = [
+    "Rarity: NORMAL",
+    "Painted Tower Shield",
+    "Armour: 33",
+    "Item Level: 13",
+    "Quality: 0",
+    "LevelReq: 6",
+    "Implicits: 1",
+    "Grants Skill: Raise Shield",
+    '\t\t<ModRange id="1" range="0.5"/>',
+  ].join("\n");
+
+  const bootsRaw = [
+    "Rarity: RARE",
+    "Test Boots",
+    "Mail Sabatons",
+    "Item Level: 11",
+    "Quality: 0",
+    "LevelReq: 6",
+    "Implicits: 0",
+    "{tags:resource,life}{prefix}{range:0.111111}+(20-29) to maximum Life",
+    "{tags:elemental_resistance,fire_resistance}{suffix}{range:0.75}+(6-10)% to Fire Resistance",
+    "{tags:elemental_resistance,lightning_resistance}{suffix}{range:0.75}+(6-10)% to Lightning Resistance",
+    '\t\t<ModRange id="1" range="0.111111"/>',
+    '\t\t<ModRange id="2" range="0.75"/>',
+    '\t\t<ModRange id="3" range="0.75"/>',
+  ].join("\n");
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="15" className="Warrior" ascendClassName="" mainSocketGroup="1">
+    <PlayerStat stat="Life" value="320"/>
+    <PlayerStat stat="EnergyShield" value="6"/>
+    <PlayerStat stat="FireResist" value="25"/>
+    <PlayerStat stat="ColdResist" value="35"/>
+    <PlayerStat stat="LightningResist" value="18"/>
+  </Build>
+  <Items activeItemSet="1">
+    <Item id="1">${maulRaw}</Item>
+    <Item id="2">${swapHammerRaw}</Item>
+    <Item id="3">${swapShieldRaw}</Item>
+    <Item id="4">${bootsRaw}</Item>
+    <ItemSet id="1">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 1 Swap" itemId="2"/>
+      <Slot name="Weapon 2 Swap" itemId="3"/>
+      <Slot name="Boots" itemId="4"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>`;
+
+  const profile = await buildProfileFromPob(xml);
+  const ranked = rankSlotsForUpgrade(accel, profile);
+
+  const w1 = ranked.find((r) => r.slot === "Weapon 1");
+  const w1Swap = ranked.find((r) => r.slot === "Weapon 1 Swap");
+  const w2Swap = ranked.find((r) => r.slot === "Weapon 2 Swap");
+  const boots = ranked.find((r) => r.slot === "Boots");
+
+  assert.ok(w1 && w1Swap && w2Swap && boots, `Expected Set I, Set II, and Boots in Weakest Slots, got ${ranked.map((r) => r.slot)}`);
+  assert.equal(w1.metrics.modCount, 5, `Expected 5 explicit mods on Forge Maul, got ${w1.metrics.modCount}`);
+  assert.ok(Math.abs(w1.metrics.weaponDps - 71) <= 1, `Expected ~71 DPS on Forge Maul, got ${w1.metrics.weaponDps}`);
+  assert.equal(w1Swap.displaySlot, "Set II Weapon");
+  assert.equal(w2Swap.displaySlot, "Set II Offhand");
+  assert.equal(w1Swap.metrics.modCount, 3, `Expected 3 explicit mods on Set II Smithing Hammer, got ${w1Swap.metrics.modCount}`);
+  assert.equal(boots.metrics.modCount, 3);
+  assert.equal(boots.metrics.life, 21);
+  assert.equal(boots.metrics.eleRes, 18);
+
+  // Auto-compare: a 1H Mace compares against Set II Weapon (Smithing Hammer), NOT Set I 2H Maul!
+  const cand1h = {
+    id: "cand_1h_mace",
+    listing: { price: { amount: 1, currency: "regal" } },
+    itemText: [
+      "Item Class: One Hand Maces",
+      "Rarity: Rare",
+      "Strong Club",
+      "Smithing Hammer",
+      "--------",
+      "Item Level: 15",
+      "--------",
+      "85% increased Physical Damage",
+      "Adds 4 to 8 Fire Damage",
+      "10% increased Attack Speed",
+    ].join("\n"),
+  };
+  const eval1h = evaluateListingForBuild(accel, cand1h, profile);
+  assert.equal(eval1h.ok, true);
+  assert.equal(eval1h.matchedSlot, "Weapon 1 Swap", `Expected 1H Mace to match Weapon 1 Swap, got ${eval1h.matchedSlot}`);
+  assert.ok(eval1h.dpsPct > 15, `Expected strong upgrade over Set II hammer, got ${eval1h.dpsPct}%`);
+
+  // Auto-compare: a 2H Mace compares against Set I Weapon 1 (71 DPS Forge Maul)!
+  const cand2h = {
+    id: "cand_2h_mace",
+    listing: { price: { amount: 1, currency: "regal" } },
+    itemText: [
+      "Item Class: Two Hand Maces",
+      "Rarity: Rare",
+      "Weak Maul",
+      "Forge Maul",
+      "--------",
+      "Item Level: 15",
+      "--------",
+      "20% increased Physical Damage",
+    ].join("\n"),
+  };
+  const eval2h = evaluateListingForBuild(accel, cand2h, profile);
+  assert.equal(eval2h.ok, true);
+  assert.equal(eval2h.matchedSlot, "Weapon 1", `Expected 2H Mace to match Weapon 1, got ${eval2h.matchedSlot}`);
+  assert.ok(eval2h.dpsPct < -20, `Expected downgrade vs 71 DPS Forge Maul, got ${eval2h.dpsPct}%`);
+});

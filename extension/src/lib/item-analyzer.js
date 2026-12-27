@@ -993,9 +993,39 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
   const candParsed = accel.parseItem(rawText);
 
   const equippedSlots = Array.isArray(buildProfile?.equippedSlots) ? buildProfile.equippedSlots : [];
-  const candidateSlots = forcedSlot
+  let candidateSlots = forcedSlot
     ? equippedSlots.filter((s) => s.slot === forcedSlot).map((s) => s.slot)
     : inferCandidateSlots(candParsed, equippedSlots);
+
+  // Pre-parse equipped items for candidate slots; when both Weapon Set I and Set II are equipped,
+  // automatically compare against whichever set matches the candidate's weapon type (e.g. 1H Mace
+  // compares against Set II 1H Mace instead of Set I 2H Maul). If both or neither match, prefer Set I.
+  const parsedBySlot = new Map();
+  for (const sName of candidateSlots) {
+    const eq = equippedSlots.find((s) => s.slot === sName);
+    if (eq?.raw) parsedBySlot.set(sName, accel.parseItem(eq.raw));
+  }
+
+  if (!forcedSlot && candidateSlots.length > 1) {
+    const hasSet1 = candidateSlots.some((s) => s === "Weapon 1" || s === "Weapon 2");
+    const hasSet2 = candidateSlots.some((s) => s === "Weapon 1 Swap" || s === "Weapon 2 Swap");
+    if (hasSet1 && hasSet2) {
+      const normType = (p) => String(p?.item_type || p?.item_class || "").trim().toLowerCase();
+      const candType = normType(candParsed);
+      const exactTypeMatches = candType
+        ? candidateSlots.filter((s) => normType(parsedBySlot.get(s)) === candType)
+        : [];
+      const set1Matches = exactTypeMatches.filter((s) => !s.endsWith("Swap"));
+      const set2Matches = exactTypeMatches.filter((s) => s.endsWith("Swap"));
+      if (set2Matches.length > 0 && set1Matches.length === 0) {
+        candidateSlots = set2Matches;
+      } else if (set1Matches.length > 0) {
+        candidateSlots = set1Matches;
+      } else {
+        candidateSlots = candidateSlots.filter((s) => !s.endsWith("Swap"));
+      }
+    }
+  }
 
   const slotsToTest = candidateSlots.length ? candidateSlots : [""];
   const baseStats = buildProfile?.stats || {};
@@ -1006,7 +1036,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
   for (const slotName of slotsToTest) {
     const equipped = slotName ? equippedSlots.find((s) => s.slot === slotName) : null;
     const oldText = equipped?.raw || "";
-    const oldParsed = oldText ? accel.parseItem(oldText) : null;
+    const oldParsed = slotName ? (parsedBySlot.get(slotName) || (oldText ? accel.parseItem(oldText) : null)) : null;
 
     const evalRes = accel.evaluateUpgrade({
       ...baseStats,

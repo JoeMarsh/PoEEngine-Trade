@@ -509,10 +509,18 @@ export function inferCandidateSlots(parsedItem, equippedSlots = []) {
     return equippedSlots.filter((s) => /jewel/i.test(s.slot)).map((s) => s.slot);
   }
   if (parsedItem.weapon_data || /\b(?:bow|crossbow|sword|mace|axe|spear|flail|dagger|claw|quarterstaff|staff|wand|sceptre|talisman|trap)\b/.test(combined)) {
-    // Only offer Weapon 2 if Weapon 2 is actually a weapon (not a shield/quiver/focus)
-    const w2 = equippedSlots.find((s) => s.slot === "Weapon 2");
-    const w2IsOffhand = w2 && /\b(?:shield|buckler|quiver|focus)\b/i.test(`${w2.base} ${w2.raw}`);
-    return w2IsOffhand ? pickAll("Weapon 1") : pickAll("Weapon 1", "Weapon 2");
+    // Offer weapon slots across Set I and Set II (excluding offhands like shields/quivers/foci).
+    // item-analyzer.js disambiguates Set I vs Set II by matching exact weapon item_type when they differ.
+    const isOffhandSlot = (slotName) => {
+      const s = equippedSlots.find((x) => x.slot === slotName);
+      return Boolean(s && /\b(?:shield|buckler|quiver|focus)\b/i.test(`${s.base} ${s.raw}`));
+    };
+    const out = [];
+    if (slotNames.has("Weapon 1")) out.push("Weapon 1");
+    if (slotNames.has("Weapon 2") && !isOffhandSlot("Weapon 2")) out.push("Weapon 2");
+    if (slotNames.has("Weapon 1 Swap")) out.push("Weapon 1 Swap");
+    if (slotNames.has("Weapon 2 Swap") && !isOffhandSlot("Weapon 2 Swap")) out.push("Weapon 2 Swap");
+    return out;
   }
   return [];
 }

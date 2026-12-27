@@ -143,10 +143,16 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
   const ranked = [];
 
   for (const eq of equippedSlots) {
-    if (/Flask|Charm|Swap/i.test(eq.slot)) continue;
+    if (/Flask|Charm/i.test(eq.slot)) continue;
+    const isSwapSlot = /Swap/i.test(eq.slot);
     const parsed = accel.parseItem(eq.raw);
     const category = inferTradeCategory(eq.slot, parsed);
     if (!category || category === "jewel") continue;
+    const displaySlot = eq.slot === "Weapon 1 Swap"
+      ? "Set II Weapon"
+      : (eq.slot === "Weapon 2 Swap"
+          ? (category.startsWith("weapon.") ? "Set II Weapon 2" : "Set II Offhand")
+          : eq.slot);
 
     const isUnique = parsed.rarity === "UNIQUE";
     const explicitMatched = (parsed.matched_lines || []).filter(
@@ -196,7 +202,7 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
         }
       }
 
-      if (eq.slot === "Weapon 1") {
+      if (eq.slot === "Weapon 1" || eq.slot === "Weapon 1 Swap") {
         if (isAttack && weaponDps > 0 && weaponDps < 550) {
           headroom += 26;
           reasons.push(`${Math.round(weaponDps)} Weapon DPS (big DPS headroom)`);
@@ -242,8 +248,15 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
       );
     }
 
+    // Keep Set I / core armour slightly ahead of secondary Set II swaps on close ties
+    if (isSwapSlot) {
+      headroom -= 8;
+    }
+
     ranked.push({
       slot: eq.slot,
+      displaySlot,
+      isSwap: isSwapSlot,
       name: eq.name,
       base: eq.base,
       rarity: parsed.rarity,

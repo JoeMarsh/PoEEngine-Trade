@@ -1,7 +1,7 @@
 {
   "accelBundle": "poe2_accel.wasm",
-  "accelBytes": 511283,
-  "accelSha256": "862c5b89fd7f8c1b8eac9753349665030537d0e773f2bd88bf721ec94d4e790c",
+  "accelBytes": 504631,
+  "accelSha256": "360f587b9882c2ef1418f64558fcf19fee4dcfbd146c5ea434d4b87efebdd7dd",
   "wasmAbiVersion": 1,
   "templateCount": 5243,
   "hasCombatSim": true,
@@ -10,5 +10,5 @@
   "pobChannel": "preview",
   "sourceVersion": null,
   "source": "dist",
-  "syncedAt": "2026-12-26T20:41:45.291Z"
+  "syncedAt": "2026-12-27T00:27:33.016Z"
 }
