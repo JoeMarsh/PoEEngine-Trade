@@ -1,9 +1,9 @@
 {
   "name": "poeengine-trade",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
-  "description": "Open-source Chrome extension for Path of Exile 2 Trade powered by PoE Engine's local Rust WASM evaluator (poe2_accel.wasm).",
+  "description": "Chrome extension for Path of Exile 2 Trade that shows live DPS and survivability upgrades, catches broken resists, and finds your best gear buys.",
   "license": "Apache-2.0",
   "scripts": {
     "sync": "node scripts/sync-wasm.mjs",
