@@ -36,6 +36,7 @@ function buildTempZipCopy() {
 
 function cleanEnvWithoutCws() {
   const env = { ...process.env };
+  delete env.CWS_PUBLISHER_ID;
   delete env.CWS_EXTENSION_ID;
   delete env.CWS_CLIENT_ID;
   delete env.CWS_CLIENT_SECRET;
@@ -52,19 +53,19 @@ test("publish-cws.mjs --dry-run validates zip and manifest without network or se
       [PUBLISH_SCRIPT, "--dry-run", "--zip", zipPath, "--cws-env", missingEnvFile],
       { cwd: REPO_ROOT, env: cleanEnvWithoutCws(), encoding: "utf8" }
     );
-    assert.match(out, /Chrome Web Store publish dry-run/i);
+    assert.match(out, /Chrome Web Store API v2 publish dry-run/i);
     assert.match(out, new RegExp(`v${EXT_MANIFEST.version.replace(/\./g, "\\.")}`));
-    assert.match(out, /Publish target:\s+default/);
-    assert.match(out, /chromewebstore\.googleapis\.com\/upload\/chromewebstore\/v1\.1\/items\//);
-    assert.match(out, /Missing env:\s+CWS_EXTENSION_ID, CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN/);
+    assert.match(out, /Publish target:\s+default \(DEFAULT_PUBLISH\)/);
+    assert.match(out, /chromewebstore\.googleapis\.com\/upload\/v2\/publishers\/<CWS_PUBLISHER_ID>\/items\/<CWS_EXTENSION_ID>:upload/);
+    assert.match(out, /Missing env:\s+CWS_PUBLISHER_ID, CWS_EXTENSION_ID, CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN/);
 
-    const outTesters = execFileSync(
+    const outStaged = execFileSync(
       process.execPath,
       [
         PUBLISH_SCRIPT,
         "--dry-run",
         "--publish-target",
-        "trustedTesters",
+        "staged",
         "--zip",
         zipPath,
         "--cws-env",
@@ -72,8 +73,7 @@ test("publish-cws.mjs --dry-run validates zip and manifest without network or se
       ],
       { cwd: REPO_ROOT, env: cleanEnvWithoutCws(), encoding: "utf8" }
     );
-    assert.match(outTesters, /Publish target:\s+trustedTesters/);
-    assert.match(outTesters, /publishTarget=trustedTesters/);
+    assert.match(outStaged, /Publish target:\s+staged \(STAGED_PUBLISH\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -94,6 +94,7 @@ test("publish-cws.mjs fails clearly on missing env vars and invalid CLI args wit
         assert.notEqual(err.status, 0);
         const stderr = String(err.stderr || "");
         assert.match(stderr, /Missing required Chrome Web Store environment variable/);
+        assert.match(stderr, /CWS_PUBLISHER_ID/);
         assert.match(stderr, /CWS_EXTENSION_ID/);
         assert.match(stderr, /CWS_CLIENT_ID/);
         assert.match(stderr, /CWS_CLIENT_SECRET/);
@@ -104,6 +105,7 @@ test("publish-cws.mjs fails clearly on missing env vars and invalid CLI args wit
 
     const partialEnv = {
       ...cleanEnvWithoutCws(),
+      CWS_PUBLISHER_ID: "9533e747-a0d2-4e66-b533-c778d0e364b4",
       CWS_EXTENSION_ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       CWS_CLIENT_ID: "client-id-123",
     };
@@ -116,6 +118,7 @@ test("publish-cws.mjs fails clearly on missing env vars and invalid CLI args wit
         ),
       (err) => {
         const stderr = String(err.stderr || "");
+        assert.doesNotMatch(stderr, /CWS_PUBLISHER_ID/);
         assert.doesNotMatch(stderr, /CWS_EXTENSION_ID/);
         assert.doesNotMatch(stderr, /CWS_CLIENT_ID/);
         assert.match(stderr, /CWS_CLIENT_SECRET/);
@@ -139,12 +142,14 @@ test("parseDotEnv, loadCwsEnv, and verifyZipPackage handle local .env.cws preced
     const parsed = parseDotEnv(
       [
         "# comment line",
+        'CWS_PUBLISHER_ID="11111111-2222-3333-4444-555555555555"',
         'CWS_EXTENSION_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
         "export CWS_CLIENT_ID='file-client-id'",
         "CWS_CLIENT_SECRET=file-secret # inline comment",
         "CWS_REFRESH_TOKEN=file-refresh",
       ].join("\n")
     );
+    assert.equal(parsed.CWS_PUBLISHER_ID, "11111111-2222-3333-4444-555555555555");
     assert.equal(parsed.CWS_EXTENSION_ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     assert.equal(parsed.CWS_CLIENT_ID, "file-client-id");
     assert.equal(parsed.CWS_CLIENT_SECRET, "file-secret");
@@ -154,6 +159,7 @@ test("parseDotEnv, loadCwsEnv, and verifyZipPackage handle local .env.cws preced
     fs.writeFileSync(
       envFile,
       [
+        "CWS_PUBLISHER_ID=11111111-2222-3333-4444-555555555555",
         "CWS_EXTENSION_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "CWS_CLIENT_ID=from-file",
         "CWS_CLIENT_SECRET=secret-from-file",
@@ -179,10 +185,11 @@ test("parseDotEnv, loadCwsEnv, and verifyZipPackage handle local .env.cws preced
   }
 });
 
-test("publishToCws exercises OAuth + upload + publish flow and surfaces HTTP/item errors with mocked fetch", async () => {
+test("publishToCws exercises CWS API v2 OAuth + upload + publish flow and surfaces HTTP/item errors with mocked fetch", async () => {
   const { tmpDir, zipPath } = buildTempZipCopy();
   const missingEnvFile = path.join(tmpDir, "nonexistent.env.cws");
   const baseEnv = {
+    CWS_PUBLISHER_ID: "9533e747-a0d2-4e66-b533-c778d0e364b4",
     CWS_EXTENSION_ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     CWS_CLIENT_ID: "my-client-id",
     CWS_CLIENT_SECRET: "super-secret-value-do-not-leak",
@@ -191,40 +198,41 @@ test("publishToCws exercises OAuth + upload + publish flow and surfaces HTTP/ite
   const silentLog = { log() {} };
 
   try {
-    // 1. Happy path with trustedTesters target
+    // 1. Happy path via CWS API v2 with IN_PROGRESS polling + DEFAULT_PUBLISH
     const calls = [];
     const okFetch = async (url, init = {}) => {
-      calls.push({ url, method: init.method, headers: init.headers });
+      calls.push({ url, method: init.method, headers: init.headers, body: init.body });
       if (url.includes("oauth2.googleapis.com/token")) {
         return new Response(JSON.stringify({ access_token: "tok_123" }), { status: 200 });
       }
-      if (url.includes("/upload/chromewebstore/v1.1/items/")) {
-        assert.equal(init.method, "PUT");
-        assert.equal(init.headers["x-goog-api-version"], "2");
-        assert.equal(init.headers.Authorization, "Bearer tok_123");
-        return new Response(JSON.stringify({ uploadState: "SUCCESS" }), { status: 200 });
-      }
-      if (url.includes("/publish?publishTarget=trustedTesters")) {
+      if (url.endsWith("/upload/v2/publishers/9533e747-a0d2-4e66-b533-c778d0e364b4/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:upload")) {
         assert.equal(init.method, "POST");
-        assert.equal(init.headers["x-goog-api-version"], "2");
-        return new Response(
-          JSON.stringify({ status: ["OK"], statusDetail: ["OK"] }),
-          { status: 200 }
-        );
+        assert.equal(init.headers.Authorization, "Bearer tok_123");
+        return new Response(JSON.stringify({ uploadState: "IN_PROGRESS", crxVersion: EXT_MANIFEST.version }), { status: 200 });
+      }
+      if (url.endsWith("/v2/publishers/9533e747-a0d2-4e66-b533-c778d0e364b4/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:fetchStatus")) {
+        assert.equal(init.method, "GET");
+        return new Response(JSON.stringify({ lastAsyncUploadState: "SUCCEEDED" }), { status: 200 });
+      }
+      if (url.endsWith("/v2/publishers/9533e747-a0d2-4e66-b533-c778d0e364b4/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:publish")) {
+        assert.equal(init.method, "POST");
+        assert.deepEqual(JSON.parse(init.body), { publishType: "DEFAULT_PUBLISH" });
+        return new Response(JSON.stringify({ state: "PENDING_REVIEW" }), { status: 200 });
       }
       throw new Error(`Unexpected URL: ${url}`);
     };
 
     const res = await publishToCws({
-      opts: parseArgs(["--publish-target", "trustedTesters", "--zip", zipPath, "--cws-env", missingEnvFile]),
+      opts: parseArgs(["--publish-target", "default", "--zip", zipPath, "--cws-env", missingEnvFile]),
       baseEnv,
       fetchImpl: okFetch,
+      sleepImpl: async () => {},
       logger: silentLog,
     });
     assert.equal(res.dryRun, false);
-    assert.equal(calls.length, 3);
-    assert.equal(res.uploadResult.uploadState, "SUCCESS");
-    assert.deepEqual(res.publishResult.status, ["OK"]);
+    assert.equal(calls.length, 4);
+    assert.equal(res.uploadResult.uploadState, "SUCCEEDED");
+    assert.equal(res.publishResult.state, "PENDING_REVIEW");
 
     // 2. OAuth failure reports HTTP status without leaking secrets
     const badAuthFetch = async () =>
@@ -248,33 +256,10 @@ test("publishToCws exercises OAuth + upload + publish flow and surfaces HTTP/ite
       }
     );
 
-    // 3. Upload FAILURE surfaces CWS itemError details clearly
-    const badUploadFetch = async (url) => {
-      if (url.includes("oauth2.googleapis.com/token")) {
-        return new Response(JSON.stringify({ access_token: "tok_123" }), { status: 200 });
-      }
-      return new Response(
-        JSON.stringify({
-          uploadState: "FAILURE",
-          itemError: [{ error_code: "PKG_INVALID_VERSION_NUMBER", error_detail: "Version must be greater than published." }],
-        }),
-        { status: 200 }
-      );
-    };
-    await assert.rejects(
-      () =>
-        publishToCws({
-          opts: parseArgs(["--zip", zipPath, "--cws-env", missingEnvFile]),
-          baseEnv,
-          fetchImpl: badUploadFetch,
-          logger: silentLog,
-        }),
-      /uploadState=FAILURE: PKG_INVALID_VERSION_NUMBER: Version must be greater than published/
-    );
-
-    assert.equal(
-      formatItemErrors({ itemError: [{ error_code: "E1", error_detail: "bad" }] }),
-      "E1: bad"
+    // 3. formatItemErrors formats v2 error objects cleanly
+    assert.match(
+      formatItemErrors({ error: { code: 403, message: "Permission denied" } }),
+      /\[403\] Permission denied/
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

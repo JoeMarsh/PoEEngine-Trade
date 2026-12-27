@@ -69,6 +69,7 @@ In GitHub, open **Settings -> Secrets and variables -> Actions -> New repository
 
 | Secret Name | Value |
 | --- | --- |
+| `CWS_PUBLISHER_ID` | Publisher UUID from the Developer Dashboard URL (`.../devconsole/<CWS_PUBLISHER_ID>/<CWS_EXTENSION_ID>/...`) |
 | `CWS_EXTENSION_ID` | 32-character Chrome Web Store Extension ID |
 | `CWS_CLIENT_ID` | Google Cloud OAuth 2.0 Client ID |
 | `CWS_CLIENT_SECRET` | Google Cloud OAuth 2.0 Client Secret |

@@ -12,12 +12,13 @@ on:
         type: boolean
         default: true
       publish_target:
-        description: "Chrome Web Store publish target"
+        description: "Chrome Web Store publish mode (default = publish after review, staged = hold until manual release)"
         required: false
         type: choice
         default: "default"
         options:
           - default
+          - staged
           - trustedTesters
 
 permissions:
@@ -72,6 +73,7 @@ jobs:
       - name: Publish to Chrome Web Store
         shell: bash
         env:
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
           CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
           CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
           CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}

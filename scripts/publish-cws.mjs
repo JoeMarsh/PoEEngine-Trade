@@ -2,12 +2,14 @@
 /**
  * Zero-dependency Chrome Web Store publisher for PoE Engine Trade Copilot (Node 20+).
  *
- * Uses Google's official Chrome Web Store Publish API v1.1:
+ * Uses Google's official Chrome Web Store API v2:
  *   - OAuth2 token refresh: https://oauth2.googleapis.com/token
- *   - Package upload (PUT): https://chromewebstore.googleapis.com/upload/chromewebstore/v1.1/items/{id}
- *   - Publish (POST):       https://chromewebstore.googleapis.com/chromewebstore/v1.1/items/{id}/publish
+ *   - Package upload (POST): https://chromewebstore.googleapis.com/upload/v2/publishers/{publisherId}/items/{itemId}:upload
+ *   - Status poll (GET):     https://chromewebstore.googleapis.com/v2/publishers/{publisherId}/items/{itemId}:fetchStatus
+ *   - Publish (POST):        https://chromewebstore.googleapis.com/v2/publishers/{publisherId}/items/{itemId}:publish
  *
  * Credentials are read from environment variables (or an optional gitignored local `.env.cws` file):
+ *   CWS_PUBLISHER_ID
  *   CWS_EXTENSION_ID
  *   CWS_CLIENT_ID
  *   CWS_CLIENT_SECRET
@@ -16,8 +18,8 @@
  * Usage:
  *   node scripts/publish-cws.mjs --dry-run
  *   node scripts/publish-cws.mjs --publish-target default
- *   node scripts/publish-cws.mjs --publish-target trustedTesters
- *   node scripts/publish-cws.mjs --zip dist/poeengine-trade-v0.3.0.zip
+ *   node scripts/publish-cws.mjs --publish-target staged
+ *   node scripts/publish-cws.mjs --zip dist/poeengine-trade-v0.3.1.zip
  */
 
 import crypto from "node:crypto";
@@ -34,19 +36,29 @@ const DEFAULT_ENV_FILE = path.join(REPO_ROOT, ".env.cws");
 
 export const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const CWS_API_ORIGIN = "https://chromewebstore.googleapis.com";
-export const VALID_PUBLISH_TARGETS = new Set(["default", "trustedTesters"]);
+export const VALID_PUBLISH_TARGETS = new Set(["default", "staged", "trustedTesters"]);
 export const REQUIRED_ENV_VARS = Object.freeze([
+  "CWS_PUBLISHER_ID",
   "CWS_EXTENSION_ID",
   "CWS_CLIENT_ID",
   "CWS_CLIENT_SECRET",
   "CWS_REFRESH_TOKEN",
 ]);
-const ALLOWED_PUBLISH_STATUSES = new Set([
+const ALLOWED_UPLOAD_STATES = new Set(["SUCCEEDED", "SUCCESS"]);
+const ALLOWED_PUBLISH_STATES = new Set([
+  "PENDING_REVIEW",
+  "SUBMITTED",
+  "STAGED",
+  "PUBLISHED",
+  "PUBLISHED_TO_TESTERS",
   "OK",
   "OK_WITH_WARNINGS",
-  "PENDING_REVIEW",
-  "PUBLISHED_WITH_FRICTION_DIALOG",
 ]);
+
+export function resolvePublishType(publishTarget) {
+  if (publishTarget === "staged") return "STAGED_PUBLISH";
+  return "DEFAULT_PUBLISH";
+}
 
 export function parseArgs(argv) {
   const opts = {
@@ -65,7 +77,7 @@ export function parseArgs(argv) {
     } else if (arg === "--no-publish") {
       opts.noPublish = true;
     } else if (arg === "--publish-target") {
-      if (!argv[i + 1]) throw new Error("Missing value for --publish-target (expected 'default' or 'trustedTesters').");
+      if (!argv[i + 1]) throw new Error("Missing value for --publish-target (expected 'default', 'staged', or 'trustedTesters').");
       opts.publishTarget = argv[++i];
     } else if (arg.startsWith("--publish-target=")) {
       opts.publishTarget = arg.slice("--publish-target=".length);
@@ -88,7 +100,7 @@ export function parseArgs(argv) {
 
   if (!VALID_PUBLISH_TARGETS.has(opts.publishTarget)) {
     throw new Error(
-      `Invalid --publish-target "${opts.publishTarget}". Expected "default" or "trustedTesters".`
+      `Invalid --publish-target "${opts.publishTarget}". Expected "default", "staged", or "trustedTesters".`
     );
   }
 
@@ -146,7 +158,6 @@ function readZipEntries(zipBuf) {
     throw new Error("Package file does not start with a valid ZIP header.");
   }
 
-  // Locate End of Central Directory (EOCD) record near end of buffer
   const minPos = Math.max(0, zipBuf.length - 65557);
   let eocdPos = -1;
   for (let i = zipBuf.length - 22; i >= minPos; i--) {
@@ -286,13 +297,14 @@ async function readResponsePayload(resp) {
   }
 }
 
-export function buildCwsUrls(extensionId, publishTarget) {
+export function buildCwsUrls(publisherId, extensionId) {
+  const pub = publisherId === "<CWS_PUBLISHER_ID>" ? publisherId : encodeURIComponent(publisherId);
   const id = extensionId === "<CWS_EXTENSION_ID>" ? extensionId : encodeURIComponent(extensionId);
-  const target = encodeURIComponent(publishTarget);
+  const resource = `publishers/${pub}/items/${id}`;
   return {
-    uploadUrl: `${CWS_API_ORIGIN}/upload/chromewebstore/v1.1/items/${id}`,
-    itemStatusUrl: `${CWS_API_ORIGIN}/chromewebstore/v1.1/items/${id}?projection=DRAFT`,
-    publishUrl: `${CWS_API_ORIGIN}/chromewebstore/v1.1/items/${id}/publish?publishTarget=${target}`,
+    uploadUrl: `${CWS_API_ORIGIN}/upload/v2/${resource}:upload`,
+    itemStatusUrl: `${CWS_API_ORIGIN}/v2/${resource}:fetchStatus`,
+    publishUrl: `${CWS_API_ORIGIN}/v2/${resource}:publish`,
   };
 }
 
@@ -317,23 +329,22 @@ async function fetchAccessToken(env, fetchImpl) {
   return String(json.access_token);
 }
 
-async function waitForUploadCompletion(urls, accessToken, fetchImpl, sleepImpl, maxAttempts = 6) {
+async function waitForUploadCompletion(urls, accessToken, fetchImpl, sleepImpl, maxAttempts = 12) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     await sleepImpl(5000);
     const resp = await fetchImpl(urls.itemStatusUrl, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${accessToken}`,
-        "x-goog-api-version": "2",
       },
     });
     const { json, rawText } = await readResponsePayload(resp);
     if (!resp.ok) {
       const detail = formatItemErrors(json) || rawText.slice(0, 240);
-      throw new Error(`Draft status poll failed (HTTP ${resp.status}): ${detail}`);
+      throw new Error(`Status poll failed (HTTP ${resp.status}): ${detail}`);
     }
-    const state = json?.uploadState || "UNKNOWN";
-    if (state === "SUCCESS") return json;
+    const state = json?.lastAsyncUploadState || json?.uploadState || "UNKNOWN";
+    if (ALLOWED_UPLOAD_STATES.has(state)) return { ...json, uploadState: state };
     if (state !== "IN_PROGRESS") {
       const detail = formatItemErrors(json) || "no error detail returned";
       throw new Error(`Upload ended in state ${state}: ${detail}`);
@@ -352,17 +363,20 @@ export async function publishToCws({
   const pkg = verifyZipPackage({ zipPath: opts.zipPath });
   const { env, missing, loadedEnvFile } = loadCwsEnv(baseEnv, opts.envFile);
 
+  const previewPub = env.CWS_PUBLISHER_ID || "<CWS_PUBLISHER_ID>";
   const previewId = env.CWS_EXTENSION_ID || "<CWS_EXTENSION_ID>";
-  const urls = buildCwsUrls(previewId, opts.publishTarget);
+  const urls = buildCwsUrls(previewPub, previewId);
+  const publishType = resolvePublishType(opts.publishTarget);
 
   if (opts.dryRun) {
-    logger.log("Chrome Web Store publish dry-run (no network calls):");
+    logger.log("Chrome Web Store API v2 publish dry-run (no network calls):");
     logger.log(`  Extension:      ${pkg.manifest.name} v${pkg.manifest.version}`);
     logger.log(`  Package:        ${path.relative(REPO_ROOT, pkg.zipPath)} (${pkg.sizeBytes.toLocaleString()} bytes, ${pkg.entryCount} files)`);
     logger.log(`  SHA-256:        ${pkg.sha256}`);
+    logger.log(`  Publisher ID:   ${env.CWS_PUBLISHER_ID || "(not set)"}`);
     logger.log(`  Extension ID:   ${env.CWS_EXTENSION_ID || "(not set)"}`);
-    logger.log(`  Publish target: ${opts.noPublish ? "upload-only (--no-publish)" : opts.publishTarget}`);
-    logger.log(`  Upload URL:     PUT ${urls.uploadUrl}`);
+    logger.log(`  Publish target: ${opts.noPublish ? "upload-only (--no-publish)" : `${opts.publishTarget} (${publishType})`}`);
+    logger.log(`  Upload URL:     POST ${urls.uploadUrl}`);
     if (!opts.noPublish) {
       logger.log(`  Publish URL:    POST ${urls.publishUrl}`);
     }
@@ -372,9 +386,9 @@ export async function publishToCws({
     if (missing.length > 0) {
       logger.log(`  Missing env:    ${missing.join(", ")} (required for live publish)`);
     } else {
-      logger.log("  Credentials:    all 4 required CWS_* env vars present");
+      logger.log("  Credentials:    all 5 required CWS_* env vars present");
     }
-    return { dryRun: true, pkg, missing, publishTarget: opts.publishTarget, urls };
+    return { dryRun: true, pkg, missing, publishTarget: opts.publishTarget, publishType, urls };
   }
 
   if (missing.length > 0) {
@@ -384,25 +398,25 @@ export async function publishToCws({
     );
   }
 
+  if (/[\s/]/.test(env.CWS_PUBLISHER_ID)) {
+    throw new Error("CWS_PUBLISHER_ID must be the UUID publisher ID, not a full URL.");
+  }
   if (/[\s/]/.test(env.CWS_EXTENSION_ID)) {
-    throw new Error(
-      "CWS_EXTENSION_ID must be the 32-character extension ID, not a full URL or whitespace-padded value."
-    );
+    throw new Error("CWS_EXTENSION_ID must be the 32-character extension ID, not a full URL or whitespace-padded value.");
   }
 
   if (typeof fetchImpl !== "function") {
     throw new Error("Global fetch() is unavailable; Node.js 20+ is required.");
   }
 
-  logger.log(`Publishing ${pkg.manifest.name} v${pkg.manifest.version} (${pkg.sizeBytes.toLocaleString()} bytes)...`);
+  logger.log(`Publishing ${pkg.manifest.name} v${pkg.manifest.version} (${pkg.sizeBytes.toLocaleString()} bytes) via CWS API v2...`);
   const accessToken = await fetchAccessToken(env, fetchImpl);
 
-  // 1. Upload zip to existing Chrome Web Store item
+  // 1. Upload zip to existing Chrome Web Store item (API v2)
   const uploadResp = await fetchImpl(urls.uploadUrl, {
-    method: "PUT",
+    method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      "x-goog-api-version": "2",
       "Content-Type": "application/zip",
     },
     body: pkg.zipBytes,
@@ -416,31 +430,31 @@ export async function publishToCws({
   let uploadResult = uploadBody.json || {};
   let uploadState = uploadResult.uploadState || "UNKNOWN";
   if (uploadState === "IN_PROGRESS") {
-    logger.log("Upload accepted (IN_PROGRESS); polling draft status...");
+    logger.log("Upload accepted (IN_PROGRESS); polling item status via :fetchStatus...");
     uploadResult = await waitForUploadCompletion(urls, accessToken, fetchImpl, sleepImpl);
     uploadState = uploadResult.uploadState || "UNKNOWN";
   }
 
-  if (uploadState !== "SUCCESS") {
+  if (!ALLOWED_UPLOAD_STATES.has(uploadState)) {
     const detail = formatItemErrors(uploadResult) || uploadBody.rawText.slice(0, 300) || "no error detail returned";
     throw new Error(`Upload rejected with uploadState=${uploadState}: ${detail}`);
   }
 
-  logger.log(`Uploaded draft successfully (item=${env.CWS_EXTENSION_ID}, state=${uploadState}).`);
+  logger.log(`Uploaded draft successfully (item=${env.CWS_EXTENSION_ID}, crxVersion=${uploadResult.crxVersion || pkg.manifest.version}, state=${uploadState}).`);
 
   if (opts.noPublish) {
     logger.log("Skipping publish step (--no-publish). Draft is ready in Developer Dashboard.");
     return { dryRun: false, pkg, uploadResult, publishResult: null };
   }
 
-  // 2. Publish uploaded draft to requested target
+  // 2. Publish uploaded draft via CWS API v2 (:publish)
   const pubResp = await fetchImpl(urls.publishUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      "x-goog-api-version": "2",
-      "Content-Length": "0",
+      "Content-Type": "application/json",
     },
+    body: JSON.stringify({ publishType }),
   });
   const pubBody = await readResponsePayload(pubResp);
   if (!pubResp.ok) {
@@ -449,20 +463,16 @@ export async function publishToCws({
   }
 
   const publishResult = pubBody.json || {};
-  const statuses = Array.isArray(publishResult.status) ? publishResult.status : [];
-  const statusOk = statuses.length > 0 && statuses.every((s) => ALLOWED_PUBLISH_STATUSES.has(s));
-  if (!statusOk) {
+  const state = publishResult.state || (Array.isArray(publishResult.status) ? publishResult.status[0] : "") || "UNKNOWN";
+  if (!ALLOWED_PUBLISH_STATES.has(state)) {
     const detail = formatItemErrors(publishResult) || pubBody.rawText.slice(0, 300);
     throw new Error(
-      `Publish rejected (status=${statuses.join(",") || "UNKNOWN"}): ${detail || "check Developer Dashboard"}`
+      `Publish rejected (state=${state}): ${detail || "check Developer Dashboard"}`
     );
   }
 
-  const detailText = Array.isArray(publishResult.statusDetail) && publishResult.statusDetail.length
-    ? ` (${publishResult.statusDetail.join("; ")})`
-    : "";
   logger.log(
-    `Published v${pkg.manifest.version} to Chrome Web Store [target=${opts.publishTarget}, status=${statuses.join(",")}]${detailText}.`
+    `Published v${pkg.manifest.version} to Chrome Web Store [publishType=${publishType}, state=${state}].`
   );
 
   return { dryRun: false, pkg, uploadResult, publishResult };
@@ -474,12 +484,12 @@ function printUsage() {
       "Usage: node scripts/publish-cws.mjs [options]",
       "",
       "Options:",
-      "  --dry-run                               Verify zip & manifest without calling network",
-      "  --publish-target <default|trustedTesters>  Target audience (default: default)",
-      "  --zip <path>                            Explicit path to extension .zip",
-      "  --cws-env <path>                        Optional local dotenv file (default: .env.cws)",
-      "  --no-publish                            Upload draft only without submitting for publish",
-      "  -h, --help                              Show this help text",
+      "  --dry-run                                 Verify zip & manifest without calling network",
+      "  --publish-target <default|staged|trustedTesters>  Publish mode (default: default)",
+      "  --zip <path>                              Explicit path to extension .zip",
+      "  --cws-env <path>                          Optional local dotenv file (default: .env.cws)",
+      "  --no-publish                              Upload draft only without submitting for publish",
+      "  -h, --help                                Show this help text",
     ].join("\n")
   );
 }

@@ -33,6 +33,7 @@ function parseArgs(argv) {
   const opts = {
     repo: DEFAULT_REPO,
     port: DEFAULT_PORT,
+    publisherId: "",
     extensionId: "",
     clientId: "",
     clientSecret: "",
@@ -44,6 +45,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--repo" && argv[i + 1]) opts.repo = argv[++i];
     else if (a === "--port" && argv[i + 1]) opts.port = Number(argv[++i]) || DEFAULT_PORT;
+    else if (a === "--publisher-id" && argv[i + 1]) opts.publisherId = argv[++i].trim();
     else if (a === "--extension-id" && argv[i + 1]) opts.extensionId = argv[++i].trim();
     else if (a === "--client-id" && argv[i + 1]) opts.clientId = argv[++i].trim();
     else if (a === "--client-secret" && argv[i + 1]) opts.clientSecret = argv[++i].trim();
@@ -178,6 +180,10 @@ async function main() {
     console.log("  2. A Google Cloud OAuth 2.0 Client ID + Secret (Desktop app recommended)");
     console.log("     with Chrome Web Store API enabled at https://console.cloud.google.com/\n");
 
+    const publisherId = opts.publisherId || (await rl.question("CWS_PUBLISHER_ID (UUID from devconsole URL): ")).trim();
+    if (!/^[0-9a-f-]{36}$/i.test(publisherId)) {
+      throw new Error(`Invalid CWS_PUBLISHER_ID "${publisherId}" (expected UUID).`);
+    }
     const extensionId = opts.extensionId || (await rl.question("CWS_EXTENSION_ID (32 chars): ")).trim();
     if (!/^[a-p]{32}$/.test(extensionId)) {
       throw new Error(`Invalid CWS_EXTENSION_ID "${extensionId}" (expected 32 lowercase letters a-p).`);
@@ -222,6 +228,7 @@ async function main() {
     if (opts.writeEnv) {
       const envPath = path.join(REPO_ROOT, ".env.cws");
       const content = [
+        `CWS_PUBLISHER_ID=${publisherId}`,
         `CWS_EXTENSION_ID=${extensionId}`,
         `CWS_CLIENT_ID=${clientId}`,
         `CWS_CLIENT_SECRET=${clientSecret}`,
@@ -233,7 +240,8 @@ async function main() {
     }
 
     if (!opts.skipGh) {
-      console.log(`\nSaving all 4 GitHub Actions secrets to ${opts.repo}...`);
+      console.log(`\nSaving all 5 GitHub Actions secrets to ${opts.repo}...`);
+      setGitHubSecret(opts.repo, "CWS_PUBLISHER_ID", publisherId);
       setGitHubSecret(opts.repo, "CWS_EXTENSION_ID", extensionId);
       setGitHubSecret(opts.repo, "CWS_CLIENT_ID", clientId);
       setGitHubSecret(opts.repo, "CWS_CLIENT_SECRET", clientSecret);
