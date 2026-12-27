@@ -22,9 +22,17 @@ This 5-minute guide covers setting up automated Chrome Web Store uploads and pub
    - If using OAuth 2.0 Playground in Step 3, add `https://developers.google.com/oauthplayground` under **Authorized redirect URIs**.
    - Click **Create** and copy the **Client ID** (`CWS_CLIENT_ID`) and **Client secret** (`CWS_CLIENT_SECRET`).
 
-## 3. Generate `CWS_REFRESH_TOKEN`
+## 3. Generate `CWS_REFRESH_TOKEN` and Save All 4 Secrets (Fastest: 1-Command Helper)
 
-### Option A: Google OAuth 2.0 Playground (fastest)
+If you created a **Desktop app** OAuth client in Step 2 (no redirect URI setup needed) and are signed into `gh`:
+
+```bash
+npm run setup:cws
+```
+
+This prompts for `CWS_EXTENSION_ID`, `CWS_CLIENT_ID`, and `CWS_CLIENT_SECRET`, opens Google's OAuth consent screen, catches the local `http://127.0.0.1:48123/callback` redirect automatically, exchanges the code for `CWS_REFRESH_TOKEN`, saves all 4 secrets to GitHub Actions via `gh secret set`, and triggers a dry-run workflow verification.
+
+### Manual Option A: Google OAuth 2.0 Playground
 
 1. Open [Google OAuth 2.0 Playground](https://developers.google.com/oauthplayground/).
 2. Click the gear icon (**OAuth 2.0 configuration**) in the top right:

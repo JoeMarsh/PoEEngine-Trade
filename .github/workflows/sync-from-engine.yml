@@ -1,0 +1,94 @@
+name: Sync WASM from PoE Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      auto_tag:
+        description: "Automatically bump patch version and push tag to trigger Chrome Web Store publish"
+        required: false
+        type: boolean
+        default: true
+      manifest_url:
+        description: "Remote PoE Engine WASM manifest URL"
+        required: false
+        type: string
+        default: "https://poeengine.com/data/wasm/manifest.json"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-from-engine
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Sync poe2_accel.wasm from live PoE Engine manifest
+        run: node scripts/sync-wasm.mjs --remote "${{ inputs.manifest_url || 'https://poeengine.com/data/wasm/manifest.json' }}"
+
+      - name: Check for synced changes
+        id: diff
+        shell: bash
+        run: |
+          if git diff --quiet -- extension/wasm/; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with live PoE Engine WASM."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status --short extension/wasm/
+          fi
+
+      - name: Bump patch version when synced artifacts changed
+        if: steps.diff.outputs.changed == 'true'
+        id: ver
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const bump = (v) => {
+              const parts = String(v).split(".").map(Number);
+              parts[2] = (parts[2] || 0) + 1;
+              return parts.join(".");
+            };
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const man = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            const wm = JSON.parse(fs.readFileSync("extension/wasm/wasm-manifest.json", "utf8"));
+            const next = bump(man.version || pkg.version || "0.3.0");
+            pkg.version = next;
+            man.version = next;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            fs.writeFileSync("extension/manifest.json", JSON.stringify(man, null, 2) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `next_version=${next}\nengine_version=${wm.engineVersion || "unknown"}\n`);
+          '
+
+      - name: Run unit & WASM integration tests
+        if: steps.diff.outputs.changed == 'true'
+        run: node --test tests/*.test.mjs
+
+      - name: Package release zip
+        if: steps.diff.outputs.changed == 'true'
+        run: node scripts/package-zip.mjs
+
+      - name: Commit, push, and optionally tag release
+        if: steps.diff.outputs.changed == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add extension/wasm/ package.json extension/manifest.json
+          git commit -m "Sync poe2_accel.wasm from PoE Engine v${{ steps.ver.outputs.engine_version }} (extension v${{ steps.ver.outputs.next_version }})"
+          git push origin HEAD:main
+          if [ "${{ inputs.auto_tag }}" = "true" ]; then
+            git tag -a "v${{ steps.ver.outputs.next_version }}" -m "Release v${{ steps.ver.outputs.next_version }}"
+            git push origin "v${{ steps.ver.outputs.next_version }}"
+          fi

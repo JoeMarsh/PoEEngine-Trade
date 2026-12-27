@@ -12,6 +12,7 @@
     "test": "node --test tests/*.test.mjs",
     "package": "node scripts/package-zip.mjs",
     "publish:cws": "node scripts/publish-cws.mjs",
+    "setup:cws": "node scripts/setup-cws-secrets.mjs",
     "check": "npm run test"
   },
   "engines": {
