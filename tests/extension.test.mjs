@@ -623,6 +623,21 @@ test("Target Guide mode auto-selects leveling stage, flags Fits Guide / Guide Un
   assert.equal(q.filters.req_filters.filters.lvl.max, 10);
 });
 
+test("Boss time requires an actual kill on each side", () => {
+  for (const [before, after] of [[0, 0], [0, 1 / 12], [1 / 12, 0], [1 / 12, 0.5]]) {
+    const accel = {
+      hasCombatSim: true,
+      simCombatBatch: () => ({
+        elapsedMs: 1,
+        results: [before, after].map((rate) => ({ bossKillRate: rate, bossTtk: rate ? 45 : 90 })),
+      }),
+    };
+    const item = { ok: true };
+    attachCombatSimBatch(accel, { level: 90 }, [item], { combatSimTier: "t15" });
+    assert.equal(item.combatSim.bossTtkValid, Boolean(before && after));
+  }
+});
+
 test("Local poe2_sim combat batch scores Maps/hr on MS boots, T15 survival, OOM with real mana XML, and guards low levels", async () => {
   const accel = await getAccel();
   assert.equal(accel.hasCombatSim, true, "poe2_accel.wasm must export poe2_wasm_sim_combat_batch");
@@ -916,6 +931,16 @@ test("Deal Score prefers +40%/1Ex over +45%/5Ex and +4%/1Transmute, and Weakest-
     priceCurrency: "exalted",
     searchGoal: "deals",
   });
+  const fractional = await buildUpgradeSearchUrl(w1, lvl14Profile, {
+    league: "Conquerors of Wraeclast",
+    maxPrice: 0.5,
+    priceCurrency: "divine",
+    enforceMaxLevel: false,
+  });
+  const { filters } = await decodeTrade2Query(fractional.slug);
+  assert.deepEqual(filters.trade_filters.filters.price, { max: 0.5, option: "divine" });
+  assert.equal(filters.req_filters, undefined);
+
   const wDecoded = await decodeTrade2Query(wSearch.slug);
   assert.equal(wSearch.recommendedGggSort, "dps");
   const expectedFloor = Math.round(w1.metrics.weaponDps * 1.2);
@@ -1366,4 +1391,50 @@ test("poeengine.com Saved Build sync resolves real variants, routes, 1b partnerV
   assert.equal(hcPartnerItem.savedRecord.build.life, 4800);
   assert.equal(hcPartnerItem.savedRecord.exportData.gearSlots[0].name, "EQ Shield");
   assert.equal(hcPartnerItem.savedRecord.exportData.levelingStages[0].label, "EQ Stage 1");
+});
+
+test("Trade counts only equippable upgrades, including after rescoring", () => {
+  const script = fs.readFileSync(path.join(EXT_DIR, "src", "content-trade.js"), "utf8");
+  const summary = { classList: { remove() {} } };
+  const sandbox = {
+    window: { addEventListener() {} },
+    document: { getElementById: () => summary, addEventListener() {} },
+    MutationObserver: class { observe() {} },
+  };
+  vm.runInNewContext(script.replace("restoreView().then(() => initState(false));",
+    "window.test = { evalCache, updateDrawerSummary };"), sandbox);
+  const { evalCache, updateDrawerSummary } = sandbox.window.test;
+  const good = { ok: true, compositePct: 3 };
+  evalCache.set("usable", good);
+  for (const code of ["req_level", "req_str", "req_dex", "req_int"]) {
+    evalCache.set(code, { ...good, compositePct: 100, buildBreakers: [{ severity: "high", code }] });
+  }
+  updateDrawerSummary();
+  assert.match(summary.textContent, /^5 scored · 1 upgrade/);
+  evalCache.set("req_level", good);
+  updateDrawerSummary();
+  assert.match(summary.textContent, /^5 scored · 2 upgrades/);
+});
+
+test("Popup transfers only the active build code and only on a click", async () => {
+  const script = fs.readFileSync(path.join(EXT_DIR, "src", "popup.js"), "utf8");
+  const nodes = new Map();
+  function getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, { addEventListener(event, fn) { this[event] = fn; } });
+    return nodes.get(id);
+  }
+  const copies = [];
+  const sandbox = {
+    document: { getElementById, querySelectorAll: () => [] },
+    chrome: {
+      storage: { local: { get: async () => ({}) } },
+      runtime: { sendMessage: async () => ({ ok: true, activeBuild: { name: "Example", pobCode: "sample-code" } }) },
+    },
+    navigator: { clipboard: { writeText: async code => copies.push(code) } },
+  };
+  await vm.runInNewContext(script, sandbox);
+  assert.match(getElementById("activeBuildCard").innerHTML, /Copy PoB2 for overlay/);
+  assert.deepEqual(copies, []);
+  await getElementById("copyOverlayBuild").click();
+  assert.deepEqual(copies, ["sample-code"]);
 });

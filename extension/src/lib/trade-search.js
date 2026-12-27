@@ -184,19 +184,19 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
         if (modCount === 0) {
           reasons.push(parsed.rarity === "NORMAL" ? "White base (no explicit mods)" : "Low mod count");
         } else if (modCount === 1) {
-          reasons.push("Only 1 explicit mod");
+          reasons.push("1 mod");
         } else {
-          reasons.push(`Only ${modCount} explicit mods`);
+          reasons.push(`${modCount} mods`);
         }
       } else if (modCount === 4) {
         headroom += 15;
-        reasons.push("4 explicit mods (room for 5-6 mod upgrade)");
+        reasons.push("4 mods · aim for 5–6");
       }
 
       if (eq.slot === "Boots") {
         if (ms < 25) {
           headroom += 30;
-          reasons.push(`Low Movement Speed (${ms || 0}%)`);
+          reasons.push(`${ms || 0}% move speed`);
         } else if (ms < 30) {
           headroom += 14;
           reasons.push(`${ms}% MS (30-35% MS available)`);
@@ -206,7 +206,7 @@ export function rankSlotsForUpgrade(accel, buildProfile) {
       if (eq.slot === "Weapon 1" || eq.slot === "Weapon 1 Swap") {
         if (isAttack && weaponDps > 0 && weaponDps < 550) {
           headroom += 26;
-          reasons.push(`${Math.round(weaponDps)} Weapon DPS (big DPS headroom)`);
+          reasons.push(`${Math.round(weaponDps)} DPS`);
         } else if (isAttack && weaponDps > 0 && weaponDps < 750) {
           headroom += 14;
           reasons.push(`${Math.round(weaponDps)} Weapon DPS`);

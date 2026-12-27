@@ -20,7 +20,7 @@
 
   <nav class="tabs">
     <button type="button" class="tab is-active" data-tab="character">Character</button>
-    <button type="button" class="tab" data-tab="quick">Ctrl+C Check</button>
+    <button type="button" class="tab" data-tab="quick">Item check</button>
   </nav>
 
   <main id="tab-character" class="pane">
@@ -29,8 +29,8 @@
     </section>
 
     <section class="section">
-      <label class="label" for="buildInput">Import PoB2 Code, <code>pobb.in</code>, or <code>poe.ninja</code> URL</label>
-      <textarea id="buildInput" rows="3" placeholder="Paste PoB2 export string, https://pobb.in/..., or https://poe.ninja/poe2/builds/..."></textarea>
+      <label class="label" for="buildInput">Import character</label>
+      <textarea id="buildInput" rows="3" placeholder="PoB2 code, pobb.in or poe.ninja link"></textarea>
       <div class="row">
         <button type="button" id="btnImport" class="btn-primary">Import Character</button>
         <a class="btn-ghost" href="https://poe.ninja/account" target="_blank" rel="noopener">poe.ninja Sync ↗</a>
@@ -44,20 +44,20 @@
     </section>
 
     <footer class="foot">
-      <span>100% local WASM · Zero cookies read</span>
+      <span>Scored locally</span>
       <a href="https://poeengine.com" target="_blank" rel="noopener">poeengine.com ↗</a>
     </footer>
   </main>
 
   <main id="tab-quick" class="pane" hidden>
     <section class="section">
-      <label class="label" for="quickCandInput">Paste PoE2 Item (<code>Ctrl+C</code> in-game or from Trade2)</label>
+      <label class="label" for="quickCandInput">Paste item (Ctrl+C in game or on Trade)</label>
       <textarea id="quickCandInput" rows="5" placeholder="Item Class: Rings&#10;Rarity: Rare&#10;..."></textarea>
-      <details class="opt-details">
-        <summary>Optional: paste currently equipped item (if no build imported)</summary>
-        <textarea id="quickOldInput" rows="4" placeholder="Hover your equipped item in-game and press Ctrl+C..."></textarea>
+      <details class="opt-details" id="compareItem">
+        <summary>Compare with another item</summary>
+        <textarea id="quickOldInput" aria-label="Equipped item" rows="4" placeholder="Hover your equipped item in-game and press Ctrl+C..."></textarea>
       </details>
-      <button type="button" id="btnQuickEval" class="btn-primary">Score Upgrade (&lt;1 ms)</button>
+      <button type="button" id="btnQuickEval" class="btn-primary">Compare</button>
       <div id="quickResult" class="card" hidden></div>
     </section>
   </main>

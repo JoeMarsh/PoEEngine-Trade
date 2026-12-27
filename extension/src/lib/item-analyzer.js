@@ -405,8 +405,8 @@ export function attachCombatSimBatch(accel, buildProfile, evalItems, options = {
     const dMana = baseCtx.hasRealMana ? round1(candSnap.manaUptimePct - baseSnap.manaUptimePct) : 0;
     const dFit = round1(candSnap.simFitness - baseSnap.simFitness);
 
-    // Only treat Boss TTK as meaningful when at least one side actually kills the boss
-    const bossTtkValid = baseSnap.bossKillPct > 5 || candSnap.bossKillPct > 5;
+    // A timeout is not a kill. Both sides need a measured time.
+    const bossTtkValid = baseSnap.bossKillPct > 0 && candSnap.bossKillPct > 0;
 
     const simWarnings = [];
     if (baseCtx.hasRealMana && (dMana <= -6 || (candSnap.manaUptimePct < 82 && dMana <= -2))) {

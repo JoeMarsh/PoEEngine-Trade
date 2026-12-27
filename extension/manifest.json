@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "PoE Engine Trade Copilot (PoE2)",
   "short_name": "PoE Engine Trade",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Instantly see real DPS & survivability upgrades on Path of Exile 2 Trade, catch broken resists, and find your best buys.",
   "icons": {
     "16": "icons/icon16.png",

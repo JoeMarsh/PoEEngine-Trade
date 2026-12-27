@@ -54,6 +54,58 @@
 
   const HUNT_STATE_KEY = "pe_last_hunt_v1";
 
+  // Keep view preferences independent of scoring settings and the per-tab hunt.
+  const SCORING_OPEN = "pe_scoring_open_v1";
+  const OPEN_LISTINGS = "pe_open_listings_v1";
+  const MAX_OPEN_LISTINGS = 50;
+  let scoringOpen = false;
+  let openListings = new Set();
+
+  async function restoreView() {
+    try {
+      const prefs = await chrome.storage.local.get([SCORING_OPEN, OPEN_LISTINGS]);
+      scoringOpen = prefs[SCORING_OPEN] === true;
+      openListings = new Set(prefs[OPEN_LISTINGS] || []);
+    } catch {
+      // Keep using the in-memory view if storage is unavailable.
+    }
+  }
+
+  async function saveView(key, value) {
+    try {
+      await chrome.storage.local.set({ [key]: value });
+    } catch {
+      // The current tab can still remember open sections.
+    }
+  }
+
+  function bindScoringPanel(root) {
+    const panel = root.querySelector("#peScoring");
+    const select = (id) => root.querySelector(id);
+    const label = (id) => select(id)?.selectedOptions[0]?.textContent.trim();
+    function summarize() {
+      const focus = label("#peModeSelect");
+      const tier = label("#peSimTierSelect").replace(" (by Lv)", "");
+      const slot = select("#peSlotOverride").value;
+      const guide = select("#peGuideSelect")?.value;
+      const stage = label("#peGuideStageSelect")?.replace(/^Auto Stage \((.*)\)$/, "$1");
+      select("#peScoringSummary").textContent = [
+        focus + " · Sim " + tier,
+        slot && label("#peSlotOverride"),
+        guide && ["Guide", label("#peGuideSelect").replace(/ \(\d+ stages?\)$/, ""), stage].filter(Boolean).join(" · "),
+      ].filter(Boolean).join("\n");
+    }
+    summarize();
+    panel.open = scoringOpen;
+    panel.addEventListener("change", summarize);
+    panel.addEventListener("toggle", () => {
+      if (!panel.isConnected || scoringOpen === panel.open) return;
+      scoringOpen = panel.open;
+      saveView(SCORING_OPEN, scoringOpen);
+      applyDrawerPosition(root);
+    });
+  }
+
   function resolveEffectiveSearchGoal() {
     const g = state.settings.searchGoal;
     if (g === "deals" || g === "best") return g;
@@ -389,26 +441,15 @@
     const c = sim.candidate;
     const parts = [];
 
-    if (mode === "dps" && sim.bossTtkValid && (Math.abs(d.bossTtkSec) >= 0.3 || Math.abs(d.bossKillPct) >= 1)) {
-      if (Math.abs(d.bossTtkSec) >= 0.3) {
-        parts.push(`TTK ${fmtSignedNum(d.bossTtkSec, 1)}s`);
-      }
-      if (Math.abs(d.bossKillPct) >= 1) {
-        parts.push(`Kill ${fmtSignedNum(d.bossKillPct, 0)}%`);
-      }
-    } else {
-      if (Math.abs(d.mapSurvivalPct) >= 0.5) {
-        parts.push(`${sim.tierLabel} ${fmtSignedNum(d.mapSurvivalPct, 1)}%`);
-      }
-      if (Math.abs(d.mapsPerHour) >= 0.2) {
-        parts.push(`${fmtSignedNum(d.mapsPerHour, 1)} m/h`);
-      }
-      if (!parts.length && sim.bossTtkValid && Math.abs(d.bossTtkSec) >= 0.4) {
-        parts.push(`TTK ${fmtSignedNum(d.bossTtkSec, 1)}s`);
-      }
-    }
-
-    const label = parts.length ? `⚔ ${parts.join(" · ")}` : `⚔ ${sim.tierLabel} ~0`;
+    if (d.mapSurvivalPct) parts.push(`Survival ${fmtSignedNum(d.mapSurvivalPct, 1)} pp`);
+    if (d.mapsPerHour) parts.push(`${fmtSignedNum(d.mapsPerHour, 1)} maps/hr`);
+    const boss = [];
+    if (sim.bossTtkValid && d.bossTtkSec) boss.push(`Boss ${fmtSignedNum(d.bossTtkSec, 1)}s`);
+    if (d.bossKillPct) boss.push(`Boss kills ${fmtSignedNum(d.bossKillPct, 1)} pp`);
+    if (mode === "dps") parts.unshift(...boss);
+    else parts.push(...boss);
+    if (sim.hasRealMana && d.manaUptimePct) parts.push(`Mana ${fmtSignedNum(d.manaUptimePct, 1)} pp`);
+    const label = sim.tierLabel + " · " + (parts.join(" · ") || "No change");
     const hasWarn = (sim.simWarnings || []).length > 0;
     const tone = hasWarn || d.simFitness <= -1.5
       ? "pe-pill-sim-down"
@@ -419,6 +460,7 @@
       `Survival ${b.mapSurvivalPct.toFixed(0)}% → ${c.mapSurvivalPct.toFixed(0)}%`,
       `Maps/hr ${b.mapsPerHour.toFixed(1)} → ${c.mapsPerHour.toFixed(1)}`,
     ];
+    tipParts.push(`Boss kills ${b.bossKillPct}% → ${c.bossKillPct}% · pp = percentage points`);
     if (sim.bossTtkValid) {
       tipParts.push(`Boss TTK ${b.bossTtkSec.toFixed(1)}s → ${c.bossTtkSec.toFixed(1)}s`);
     }
@@ -448,37 +490,39 @@
           <span class="pe-sim-k">Boss TTK <small>(est.)</small></span>
           <span class="pe-sim-v">${b.bossTtkSec.toFixed(1)}s → ${c.bossTtkSec.toFixed(1)}s <strong class="${ttkTone}">(${fmtSignedNum(d.bossTtkSec, 1)}s)</strong></span>
         </div>`
-      : `<div class="pe-sim-metric">
-          <span class="pe-sim-k">Boss Kill <small>(est.)</small></span>
-          <span class="pe-sim-v">${b.bossKillPct.toFixed(0)}% → ${c.bossKillPct.toFixed(0)}% <strong class="pe-neu">(${fmtSignedNum(d.bossKillPct, 0)}%)</strong></span>
+      : "";
+    const killTile = `<div class="pe-sim-metric">
+          <span class="pe-sim-k">Boss kills</span>
+          <span class="pe-sim-v">${b.bossKillPct.toFixed(1)}% → ${c.bossKillPct.toFixed(1)}% <strong class="pe-neu">(${fmtSignedNum(d.bossKillPct, 1)} pp)</strong></span>
         </div>`;
 
     const fourthTile = sim.hasRealMana
       ? `<div class="pe-sim-metric">
           <span class="pe-sim-k">Mana Uptime</span>
-          <span class="pe-sim-v">${b.manaUptimePct.toFixed(0)}% → ${c.manaUptimePct.toFixed(0)}% <strong class="${manaTone}">(${fmtSignedNum(d.manaUptimePct, 0)}%)</strong></span>
+          <span class="pe-sim-v">${b.manaUptimePct.toFixed(0)}% → ${c.manaUptimePct.toFixed(0)}% <strong class="${manaTone}">(${fmtSignedNum(d.manaUptimePct, 1)} pp)</strong></span>
         </div>`
       : `<div class="pe-sim-metric">
           <span class="pe-sim-k">1-Shot Risk</span>
-          <span class="pe-sim-v">${b.bossOneShotPct.toFixed(0)}% → ${c.bossOneShotPct.toFixed(0)}% <strong class="${osTone}">(${fmtSignedNum(d.bossOneShotPct, 0)}%)</strong></span>
+          <span class="pe-sim-v">${b.bossOneShotPct.toFixed(0)}% → ${c.bossOneShotPct.toFixed(0)}% <strong class="${osTone}">(${fmtSignedNum(d.bossOneShotPct, 1)} pp)</strong></span>
         </div>`;
 
     return `
       <div class="pe-sim-box">
         <div class="pe-sim-head">
-          <span>⚔ Local Combat Sim · <strong>${esc(sim.tierFullLabel)}</strong></span>
+          <span>⚔ Sim · <strong>${esc(sim.tierFullLabel)}</strong></span>
           <span class="pe-detail-ms">${sim.elapsedMs != null ? `${sim.elapsedMs} ms` : ""}</span>
         </div>
         <div class="pe-sim-grid">
           <div class="pe-sim-metric">
             <span class="pe-sim-k">${esc(sim.tierLabel)} Survival</span>
-            <span class="pe-sim-v">${b.mapSurvivalPct.toFixed(0)}% → ${c.mapSurvivalPct.toFixed(0)}% <strong class="${survTone}">(${fmtSignedNum(d.mapSurvivalPct, 1)}%)</strong></span>
+            <span class="pe-sim-v">${b.mapSurvivalPct.toFixed(0)}% → ${c.mapSurvivalPct.toFixed(0)}% <strong class="${survTone}">(${fmtSignedNum(d.mapSurvivalPct, 1)} pp)</strong></span>
           </div>
           <div class="pe-sim-metric">
             <span class="pe-sim-k">Maps / hr</span>
             <span class="pe-sim-v">${b.mapsPerHour.toFixed(1)} → ${c.mapsPerHour.toFixed(1)} <strong class="${mphTone}">(${fmtSignedNum(d.mapsPerHour, 1)})</strong></span>
           </div>
           ${bossTile}
+          ${killTile}
           ${fourthTile}
         </div>
       </div>
@@ -492,6 +536,10 @@
     } catch {
       return "https://poeengine.com/";
     }
+  }
+
+  function cannotEquip(result) {
+    return result.buildBreakers?.some(w => w.code?.startsWith("req_")) ?? false;
   }
 
   function renderRowBadge(rowEl, res) {
@@ -513,7 +561,7 @@
     }
 
     const score = res.compositePct;
-    const cantEquip = (res.buildBreakers || []).some((w) => w.code === "req_level" || w.code?.startsWith("req_"));
+    const cantEquip = cannotEquip(res);
     const scoreTone = cantEquip
       ? "pe-pill-neutral"
       : (score >= 3 ? "pe-pill-up" : (score <= -2 ? "pe-pill-down" : "pe-pill-neutral"));
@@ -521,10 +569,10 @@
       ? `<span class="pe-pill pe-pill-warn">⛔ Can't equip</span>`
       : "";
     const dealTag = !cantEquip && isDealGem(res)
-      ? `<span class="pe-pill pe-pill-deal" title="★ DEAL: ≥ +${Number(state.settings.liveAlertMinPct || 5)}% upgrade, within your max Deal price, and zero build-breakers (configure in Rates & Deals)">★ DEAL</span>`
+      ? `<span class="pe-pill pe-pill-deal" title="★ DEAL: ≥ +${Number(state.settings.liveAlertMinPct || 5)}% upgrade, within your max Deal price, and no high-severity warnings (Rates & Deals)">★ DEAL</span>`
       : "";
     const guideTag = res.guideMatch
-      ? `<span class="pe-pill ${res.guideMatch.status === "off_weapon" ? "pe-pill-warn" : "pe-pill-guide"}" title="${esc(res.guideMatch.detail)}">${esc(res.guideMatch.label)}</span>`
+      ? `<span class="pe-pill ${res.guideMatch.status === "off_weapon" ? "pe-pill-warn" : "pe-pill-guide"}" title="${esc(res.guideMatch.detail)}">${esc(res.guideMatch.label.replace(/^🎯\s*/, ""))}</span>`
       : "";
     const formatSlotLabel = (slotName) => {
       if (slotName === "Weapon 1 Swap") return "Set II Weapon";
@@ -532,7 +580,7 @@
       return slotName;
     };
     const slotTag = res.matchedSlot
-      ? `<span class="pe-pill pe-pill-slot">vs ${esc(formatSlotLabel(res.matchedSlot))}</span>`
+      ? `<span class="pe-pill pe-pill-slot">vs ${esc(formatSlotLabel(res.matchedSlot))}${res.oldItemName ? " · " + esc(res.oldItemName) : ""}</span>`
       : `<span class="pe-pill pe-pill-slot">Baseline</span>`;
 
     const dpsTone = res.dpsPct > 0.4 ? "pe-pos" : (res.dpsPct < -0.4 ? "pe-neg" : "pe-neu");
@@ -545,7 +593,7 @@
           : "");
 
     const craftChip = res.craftPotential && res.craftPotential.gainOverListed >= 0.8
-      ? `<span class="pe-pill pe-pill-craft" title="${esc(res.craftPotential.notes.join(" · "))}">✨ ${fmtSignedPct(res.craftPotential.compositePct)} w/ ${esc(res.craftPotential.notes[0])}</span>`
+      ? `<span class="pe-pill pe-pill-craft" title="${esc(res.craftPotential.notes.join(" · "))}">${fmtSignedPct(res.craftPotential.compositePct)} w/ ${esc(res.craftPotential.notes[0])}</span>`
       : (res.craftPotential?.notes?.length
           ? `<span class="pe-pill pe-pill-open">${esc(res.craftPotential.notes.join(" · "))}</span>`
           : "");
@@ -560,7 +608,7 @@
     const simDetailHtml = buildCombatSimDetailHtml(res.combatSim);
 
     const exactChip = res.needsExactPob
-      ? `<span class="pe-pill pe-pill-exact" title="${esc((res.exactReasons || []).join("; "))}">⚡ Fast est.</span>`
+      ? `<span class="pe-pill pe-pill-exact" title="${esc((res.exactReasons || []).join("; "))}">Estimate</span>`
       : "";
 
     const d = res.deltas || {};
@@ -586,13 +634,13 @@
         ${statDiffItems.length ? `<div class="pe-diff-grid">${statDiffItems.map(([k, v, pos]) => `<span class="pe-diff-item"><span>${esc(k)}</span><strong class="${pos ? "pe-pos" : "pe-neg"}">${esc(v)}</strong></span>`).join("")}</div>` : ""}
         ${simDetailHtml}
         ${res.guideMatch ? `<div class="pe-detail-line pe-guide-line">${esc(res.guideMatch.label)} — ${esc(res.guideMatch.detail)}</div>` : ""}
-        ${res.craftPotential ? `<div class="pe-detail-line pe-craft-line">✨ Craft potential: <strong>${fmtSignedPct(res.craftPotential.compositePct)}</strong> (${esc(res.craftPotential.notes.join(" + "))})</div>` : ""}
+        ${res.craftPotential ? `<div class="pe-detail-line pe-craft-line">Craft potential: <strong>${fmtSignedPct(res.craftPotential.compositePct)}</strong> (${esc(res.craftPotential.notes.join(" + "))})</div>` : ""}
         ${allWarnings.length ? `<ul class="pe-breaker-list">${allWarnings.map((w) => `<li>⚠ ${esc(w.detail)}</li>`).join("")}</ul>` : ""}
-        ${res.needsExactPob ? `<div class="pe-detail-line pe-exact-line">⚡ ${esc((res.exactReasons || []).join(" · "))}</div>` : ""}
+        ${res.needsExactPob ? `<div class="pe-detail-line pe-exact-line">${esc((res.exactReasons || []).join(" · "))}</div>` : ""}
         ${(res.unrecognizedLines || []).length ? `<div class="pe-detail-line pe-unrec-line">Unparsed: ${res.unrecognizedLines.slice(0, 5).map((u) => `<code>${esc(u)}</code>`).join(" · ")}</div>` : ""}
         <div class="pe-detail-actions">
-          <button type="button" class="pe-mini-btn" data-pe-copy>Copy Item for PoB2</button>
-          <a class="pe-mini-btn pe-mini-gold" href="${esc(buildVerifyUrl(res.itemText))}" target="_blank" rel="noopener">Verify Exact on PoE Engine ↗</a>
+          <button type="button" class="pe-mini-btn" data-pe-copy>Copy item</button>
+          <a class="pe-mini-btn pe-mini-gold" href="${esc(buildVerifyUrl(res.itemText))}" target="_blank" rel="noopener">Open checker ↗</a>
         </div>
       </div>
     `;
@@ -620,11 +668,22 @@
 
     const toggleBtn = strip.querySelector(".pe-toggle-detail");
     const detailEl = strip.querySelector(".pe-detail");
-    toggleBtn?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const open = detailEl.hidden;
+    const listingId = rowEl.dataset.id;
+    function showDetails(open) {
       detailEl.hidden = !open;
+      toggleBtn.setAttribute("aria-expanded", String(open));
+      toggleBtn.title = open ? "Hide full stat diff" : "Show full stat diff";
       toggleBtn.textContent = open ? "Hide ▴" : "Details ▾";
+    }
+    showDetails(openListings.has(listingId));
+    toggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      showDetails(detailEl.hidden);
+      if (!listingId) return;
+      if (detailEl.hidden) openListings.delete(listingId);
+      else openListings.add(listingId);
+      if (openListings.size > MAX_OPEN_LISTINGS) openListings.delete(openListings.values().next().value);
+      saveView(OPEN_LISTINGS, [...openListings]);
     });
 
     strip.querySelector("[data-pe-copy]")?.addEventListener("click", async (e) => {
@@ -633,7 +692,7 @@
       try {
         await navigator.clipboard.writeText(res.itemText);
         btn.textContent = "✓ Copied!";
-        setTimeout(() => { btn.textContent = "Copy Item for PoB2"; }, 1800);
+        setTimeout(() => { btn.textContent = "Copy item"; }, 1800);
       } catch {
         btn.textContent = "Copy failed";
       }
@@ -654,7 +713,7 @@
       const r = evalCache.get(id);
       if (sortMode === "none") return -(rowOriginalOrder.get(row) ?? 0);
       if (!r || !r.ok) return -1e12;
-      const cantEquip = (r.buildBreakers || []).some((w) => w.code === "req_level" || w.code?.startsWith("req_"));
+      const cantEquip = cannotEquip(r);
       const hasHighBreaker = (r.buildBreakers || []).some((w) => w.severity === "high" && w.code !== "req_level" && !w.code?.startsWith("req_"));
       const priceDiv = Number(r.price?.divineValue || 0);
       // Small price tie-breaker favoring cheaper items when upgrade scores are nearly equal
@@ -988,10 +1047,11 @@
     }
     el.classList.remove("is-warn");
     const scored = Array.from(evalCache.values()).filter((r) => r?.ok);
-    const upgrades = scored.filter((r) => r.compositePct > 0.5).length;
+    const upgrades = scored.filter((r) => r.compositePct > 0.5 && !cannotEquip(r)).length;
     const deals = scored.filter(isDealGem).length;
     const simNote = simTier && simMs != null ? ` · ⚔ ${simTier} ${simMs} ms` : "";
-    el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}${lastMs ? ` (${lastMs} ms${simNote})` : ""}`;
+    el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}`;
+    el.title = lastMs ? `${lastMs} ms${simNote}` : "";
   }
 
   function renderDrawer(root) {
@@ -1026,7 +1086,7 @@
       return slotName;
     };
     const slotOptions = [
-      `<option value="">Auto-detect slot</option>`,
+      `<option value="">Auto</option>`,
       ...((b?.equippedSlots || []).map((s) => `<option value="${esc(s.slot)}" ${forcedSlot === s.slot ? "selected" : ""}>Force: ${esc(fmtSlotOpt(s.slot))}</option>`)),
     ].join("");
 
@@ -1040,12 +1100,12 @@
                 <span class="pe-slot-item">${esc(s.name)}</span>
               </div>
               <div class="pe-slot-reason">${esc(s.reason)}</div>
-              ${s.guideHint ? `<div class="pe-slot-guide">🎯 ${esc(s.guideHint)}</div>` : ""}
+              ${s.guideHint ? `<div class="pe-slot-guide">${esc(s.guideHint)}</div>` : ""}
             </div>
-            <button type="button" class="pe-search-btn" data-pe-hunt-slot="${esc(s.slot)}" title="Search this slot (Ctrl+click or middle-click for new tab)">Search</button>
+            <button type="button" class="pe-search-btn" data-pe-hunt-slot="${esc(s.slot)}" title="Search this slot (Ctrl+click or middle-click for new tab)">Search ↗</button>
           </div>
         `).join("")
-      : `<div class="pe-empty-box">No character loaded yet. Switch to <strong>Import</strong> to paste a PoB2 code, <code>pobb.in</code>, or <code>poe.ninja</code> URL — or visit <code>poeengine.com</code> to auto-sync.</div>`;
+      : `<div class="pe-empty-box">Choose <strong>Import Build</strong> or sync from poeengine.com.</div>`;
 
     const charLvl = Number(b?.level || 0);
     const isLevelingChar = charLvl > 0 && charLvl <= 60;
@@ -1071,19 +1131,19 @@
         ];
 
     const levelFilterRow = charLvl > 0 && charLvl < 90
-      ? `<label class="pe-level-toggle"><input type="checkbox" id="peEnforceMaxLevel" ${enforceMaxLevel ? "checked" : ""} /><span>Cap search to my level (≤ Lv ${charLvl})</span></label>`
+      ? `<label class="pe-level-toggle"><input type="checkbox" id="peEnforceMaxLevel" ${enforceMaxLevel ? "checked" : ""} /><span>Cap to level (≤ Lv ${charLvl})</span></label>`
       : "";
 
     const canRefreshChar = Boolean(b?.sourceUrl && /(?:poe\.ninja|pobb\.in)/i.test(b.sourceUrl));
     const guideOptions = [
       `<option value="">None (current gear only)</option>`,
       ...(state.guides || []).map(
-        (g) => `<option value="${esc(g.id)}" ${state.settings.activeGuideId === g.id ? "selected" : ""}>🎯 ${esc(g.name)} (${g.stageCount} stage${g.stageCount === 1 ? "" : "s"})</option>`
+        (g) => `<option value="${esc(g.id)}" ${state.settings.activeGuideId === g.id ? "selected" : ""}>${esc(g.name)} (${g.stageCount} stage${g.stageCount === 1 ? "" : "s"})</option>`
       ),
     ].join("");
     const activeGuideFull = (state.guides || []).find((g) => g.id === state.settings.activeGuideId) || null;
     const stageSelectHtml = activeGuideFull && activeGuideFull.stages.length > 1
-      ? `<select id="peGuideStageSelect" class="pe-select pe-stage-select" title="Leveling stage">
+      ? `<select aria-label="Guide stage" id="peGuideStageSelect" class="pe-select pe-stage-select" title="Leveling stage">
           <option value="auto" ${state.settings.activeGuideStageIdx === null || state.settings.activeGuideStageIdx === undefined ? "selected" : ""}>Auto Stage (${esc(state.activeGuide?.stage?.label || "Match Lv")})</option>
           ${activeGuideFull.stages.map((st) => `<option value="${st.index}" ${state.settings.activeGuideStageIdx === st.index ? "selected" : ""}>${esc(st.label)}${st.skill ? ` · ${esc(st.skill)}` : ""}</option>`).join("")}
         </select>`
@@ -1099,13 +1159,12 @@
       <div class="pe-drawer-head" title="Drag to move · Double-click to reset position">
         <div class="pe-brand">
           <span class="pe-drag-grip" aria-hidden="true">⋮⋮</span>
-          <span class="pe-brand-gem">◆</span>
+          <img class="pe-brand-gem" src="${chrome.runtime.getURL("icons/icon32.png")}" width="19" height="19" draggable="false" alt="" />
           <div>
-            <div class="pe-brand-title">PoE Engine Trade Copilot</div>
-            <div class="pe-brand-sub">${state.wasm ? `WASM v${esc(state.wasm.engineVersion)} · ${Number(state.wasm.templateCount).toLocaleString()} templates` : "Local Rust WASM"}</div>
+            <div class="pe-brand-title" title="${state.wasm ? `Engine v${esc(state.wasm.engineVersion)} · ${Number(state.wasm.templateCount).toLocaleString()} templates` : "Local scoring"}">PoE Engine Trade Copilot</div>
           </div>
         </div>
-        <button type="button" class="pe-icon-btn" id="peCollapseDrawer" title="Collapse">✕</button>
+        <button type="button" class="pe-icon-btn" id="peCollapseDrawer" title="Collapse" aria-label="Collapse">−</button>
       </div>
 
       <div class="pe-drawer-bar">
@@ -1123,49 +1182,52 @@
         <div id="pe-action-banner" class="pe-action-banner" hidden></div>
       </div>
 
-      <div class="pe-controls-grid">
-        <label class="pe-field">
-          <span>Sort Page</span>
-          <select id="peSortSelect" class="pe-select">
-            <option value="value" ${effSort === "value" ? "selected" : ""}>Best Deals (Value)</option>
-            <option value="upgrade" ${effSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
-            <option value="sim" ${effSort === "sim" ? "selected" : ""}>Best Combat Sim</option>
-            <option value="dps" ${effSort === "dps" ? "selected" : ""}>Best DPS %</option>
-            <option value="ehp" ${effSort === "ehp" ? "selected" : ""}>Best EHP %</option>
-            <option value="none" ${effSort === "none" ? "selected" : ""}>Trade Default</option>
-          </select>
-        </label>
-        <label class="pe-field">
-          <span>Focus</span>
-          <select id="peModeSelect" class="pe-select">
-            <option value="balanced" ${state.settings.mode === "balanced" ? "selected" : ""}>Balanced</option>
-            <option value="dps" ${state.settings.mode === "dps" ? "selected" : ""}>Boss DPS</option>
-            <option value="hc" ${state.settings.mode === "hc" ? "selected" : ""}>HC Survival</option>
-          </select>
-        </label>
-        <label class="pe-field">
-          <span>Combat Sim</span>
-          <select id="peSimTierSelect" class="pe-select" title="Local Rust poe2_sim encounter tier">
-            <option value="auto" ${(state.settings.combatSimTier || "auto") === "auto" ? "selected" : ""}>Auto (by Lv)</option>
-            <option value="t15" ${state.settings.combatSimTier === "t15" ? "selected" : ""}>T15 Juiced</option>
-            <option value="early" ${state.settings.combatSimTier === "early" ? "selected" : ""}>Early Maps</option>
-            <option value="campaign" ${state.settings.combatSimTier === "campaign" ? "selected" : ""}>Campaign</option>
-            <option value="uber" ${state.settings.combatSimTier === "uber" ? "selected" : ""}>Pinnacle Uber</option>
-            <option value="off" ${state.settings.combatSimTier === "off" ? "selected" : ""}>Off</option>
-          </select>
-        </label>
-        <label class="pe-field">
-          <span>Slot Compare</span>
-          <select id="peSlotOverride" class="pe-select">${slotOptions}</select>
-        </label>
-        ${(state.guides || []).length ? `
-          <label class="pe-field pe-field-full">
-            <span>Target Guide (Optional)</span>
-            <select id="peGuideSelect" class="pe-select">${guideOptions}</select>
-            ${stageSelectHtml}
+      <label class="pe-sort-bar">
+        <span>Sort</span>
+        <select id="peSortSelect" class="pe-select">
+          <option value="value" ${effSort === "value" ? "selected" : ""}>Best Deals (Value)</option>
+          <option value="upgrade" ${effSort === "upgrade" ? "selected" : ""}>Best Upgrade %</option>
+          <option value="sim" ${effSort === "sim" ? "selected" : ""}>Best Combat Sim</option>
+          <option value="dps" ${effSort === "dps" ? "selected" : ""}>Best DPS %</option>
+          <option value="ehp" ${effSort === "ehp" ? "selected" : ""}>Best EHP %</option>
+          <option value="none" ${effSort === "none" ? "selected" : ""}>Trade Default</option>
+        </select>
+      </label>
+      <details id="peScoring">
+        <summary>Scoring <span id="peScoringSummary"></span></summary>
+        <div class="pe-controls-grid">
+          <label class="pe-field">
+            <span>Focus</span>
+            <select id="peModeSelect" class="pe-select">
+              <option value="balanced" ${state.settings.mode === "balanced" ? "selected" : ""}>Balanced</option>
+              <option value="dps" ${state.settings.mode === "dps" ? "selected" : ""}>Boss DPS</option>
+              <option value="hc" ${state.settings.mode === "hc" ? "selected" : ""}>HC Survival</option>
+            </select>
           </label>
-        ` : ""}
-      </div>
+          <label class="pe-field">
+            <span>Combat Sim</span>
+            <select id="peSimTierSelect" class="pe-select" title="Simulated encounter difficulty">
+              <option value="auto" ${(state.settings.combatSimTier || "auto") === "auto" ? "selected" : ""}>Auto (by Lv)</option>
+              <option value="t15" ${state.settings.combatSimTier === "t15" ? "selected" : ""}>T15 Juiced</option>
+              <option value="early" ${state.settings.combatSimTier === "early" ? "selected" : ""}>Early Maps</option>
+              <option value="campaign" ${state.settings.combatSimTier === "campaign" ? "selected" : ""}>Campaign</option>
+              <option value="uber" ${state.settings.combatSimTier === "uber" ? "selected" : ""}>Pinnacle Uber</option>
+              <option value="off" ${state.settings.combatSimTier === "off" ? "selected" : ""}>Off</option>
+            </select>
+          </label>
+          <label class="pe-field">
+            <span>Slot</span>
+            <select id="peSlotOverride" class="pe-select">${slotOptions}</select>
+          </label>
+          ${(state.guides || []).length ? `
+            <label class="pe-field pe-field-full">
+              <span>Guide</span>
+              <select id="peGuideSelect" class="pe-select">${guideOptions}</select>
+              ${stageSelectHtml}
+            </label>
+          ` : ""}
+        </div>
+      </details>
 
       <div class="pe-tabs">
         <button type="button" class="pe-tab ${activeDrawerTab === "hunter" ? "is-active" : ""}" data-pe-tab="hunter">Weakest Slots</button>
@@ -1179,9 +1241,9 @@
           <button type="button" class="pe-goal-btn ${effGoal === "best" ? "is-active" : ""}" data-pe-goal="best" title="Purely the strongest upgrade under your Max price. Pulls highest DPS/Sum from GGG when >30 matches + sorts by Upgrade %.">Max Upgrade</button>
         </div>
         <div class="pe-budget-bar">
-          <span>Max:</span>
-          <input type="number" id="peBudgetAmt" class="pe-num-input pe-budget-num" min="1" max="9999" value="${effAmount > 0 ? effAmount : 5}" ${effCurrency === "any" ? "disabled" : ""} />
-          <select id="peBudgetCur" class="pe-select pe-budget-cur">
+          <label for="peBudgetAmt">Max price</label>
+          <input type="number" id="peBudgetAmt" required class="pe-num-input pe-budget-num" min="0.01" step="any" max="9999" value="${effAmount > 0 ? effAmount : 5}" ${effCurrency === "any" ? "disabled" : ""} />
+          <select id="peBudgetCur" aria-label="Price currency" class="pe-select pe-budget-cur">
             ${CURRENCY_OPTIONS.map(([id, lbl]) => `<option value="${id}" ${effCurrency === id ? "selected" : ""}>${lbl}</option>`).join("")}
           </select>
         </div>
@@ -1203,7 +1265,7 @@
 
       <div class="pe-tab-body" ${activeDrawerTab === "settings" ? "" : "hidden"}>
         <div class="pe-settings-stack">
-          <div class="pe-help-note"><strong>★ DEAL</strong> highlights items beating your min upgrade % under your max Deal price with zero build-breakers.</div>
+          <div class="pe-help-note"><strong>★ DEAL</strong> uses these limits and excludes high-severity warnings.</div>
           <label class="pe-setting-row">
             <span>Exalted per 1 Divine</span>
             <input type="number" id="peExRate" class="pe-num-input" min="1" max="2000" value="${Number(state.settings.exPerDivine || 150)}" />
@@ -1230,6 +1292,7 @@
       </div>
     `;
 
+    bindScoringPanel(root);
     bindDrawerEvents(root);
     applyDrawerPosition(root);
     updateDrawerSummary();
@@ -1248,6 +1311,7 @@
       }
       const resp = await safeSendMessage({ type: "SELECT_BUILD", id: e.target.value });
       if (resp?.ok) {
+        forcedSlot = "";
         state = { ...state, ...resp };
         evalCache.clear();
         ensureDrawer();
@@ -1347,13 +1411,24 @@
     });
 
     root.querySelector("#peBudgetAmt")?.addEventListener("change", async (e) => {
-      const amt = Math.max(1, Number(e.target.value || 1));
-      await updateSettings({ hunterBudgetAmount: amt }, false);
+      const input = e.target;
+      if (!input.value || !input.reportValidity()) {
+        input.value = state.settings.hunterBudgetAmount || 5;
+        return;
+      }
+      const amt = input.valueAsNumber;
+      const currency = root.querySelector("#peBudgetCur").value;
+      // Do not tear down the next button between pointerdown and click on blur.
+      state.settings.hunterBudgetAmount = amt;
+      root.querySelectorAll("[data-pe-preset-amt]").forEach((btn) => {
+        btn.classList.toggle("is-active", btn.dataset.pePresetCur === currency && Number(btn.dataset.pePresetAmt) === amt);
+      });
+      await safeSendMessage({ type: "UPDATE_SETTINGS", settings: { hunterBudgetAmount: amt } });
     });
 
     root.querySelector("#peBudgetCur")?.addEventListener("change", async (e) => {
       const cur = e.target.value;
-      const amt = cur === "any" ? 0 : Math.max(1, Number(state.settings.hunterBudgetAmount || 5));
+      const amt = cur === "any" ? 0 : Number(state.settings.hunterBudgetAmount || 5);
       await updateSettings({ hunterBudgetCurrency: cur, hunterBudgetAmount: amt }, false);
     });
 
@@ -1370,13 +1445,14 @@
     });
 
     const runSlotSearch = async (btn, openInNewTab) => {
+      if (!root.querySelector("#peBudgetAmt").reportValidity()) return;
       const slot = btn.getAttribute("data-pe-hunt-slot");
       const charLvl = Number(state.activeBuild?.level || 0);
       const isLeveling = charLvl > 0 && charLvl <= 60;
       const priceCurrency = state.settings.hunterBudgetCurrency ?? (isLeveling ? "exalted" : "divine");
       const maxPrice = priceCurrency === "any"
         ? 0
-        : Math.max(1, Number(root.querySelector("#peBudgetAmt")?.value || state.settings.hunterBudgetAmount || 5));
+        : Number(root.querySelector("#peBudgetAmt")?.value || state.settings.hunterBudgetAmount || 5);
       const enforceLvl = state.settings.enforceMaxLevel !== false;
       const searchGoal = resolveEffectiveSearchGoal();
       const league = detectLeagueFromPath();
@@ -1418,7 +1494,7 @@
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = "Search";
+        btn.textContent = "Search ↗";
       }
     };
 
@@ -1503,6 +1579,14 @@
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (contextDead || area !== "local") return;
+      if (changes[SCORING_OPEN]) {
+        scoringOpen = changes[SCORING_OPEN].newValue === true;
+        const panel = document.getElementById("peScoring");
+        if (panel) panel.open = scoringOpen;
+      }
+      if (changes[OPEN_LISTINGS]) {
+        openListings = new Set(changes[OPEN_LISTINGS].newValue || []);
+      }
       if (changes.pe_trade_builds_v1 || changes.pe_trade_active_id_v1) {
         initState(true);
         return;
@@ -1536,6 +1620,7 @@
   async function initState(forceRescore = false) {
     const resp = await safeSendMessage({ type: "GET_STATE" });
     if (resp?.ok) {
+      if (state.activeBuild?.id !== resp.activeBuild?.id) forcedSlot = "";
       state = { ...state, ...resp };
     }
     currentSort = resolveEffectiveSort();
@@ -1569,5 +1654,5 @@
   });
 
   domObserver.observe(document.body, { childList: true, subtree: true });
-  initState(false);
+  restoreView().then(() => initState(false));
 })();

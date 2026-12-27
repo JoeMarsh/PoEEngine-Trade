@@ -273,11 +273,11 @@
         zIndex: "99999",
         maxWidth: "340px",
         padding: "10px 14px",
-        borderRadius: "9px",
+        borderRadius: "1px",
         border: "1px solid #c89b3c",
-        background: "rgba(20, 18, 16, 0.96)",
+        background: "#161615",
         color: "#f5d78c",
-        fontFamily: "system-ui, -apple-system, Segoe UI, sans-serif",
+        fontFamily: "Segoe UI, system-ui, sans-serif",
         fontSize: "12.5px",
         fontWeight: "500",
         lineHeight: "1.35",
@@ -289,13 +289,13 @@
     el.textContent = message;
     if (tone === "ok") {
       el.style.borderColor = "#4ade80";
-      el.style.color = "#86efac";
+      el.style.color = "#99ce9a";
     } else if (tone === "cooldown") {
       el.style.borderColor = "#f59e0b";
       el.style.color = "#fcd34d";
     } else if (tone === "warn") {
       el.style.borderColor = "#f87171";
-      el.style.color = "#fca5a5";
+      el.style.color = "#f19280";
     } else {
       el.style.borderColor = "#c89b3c";
       el.style.color = "#f5d78c";
@@ -408,7 +408,7 @@
           text: "⚠ Sign in needed",
           title: msg,
           borderColor: "#f87171",
-          color: "#fca5a5",
+          color: "#f19280",
           disabled: false,
         });
         showToast(`⚠ ${msg}`, "warn", 7000);
@@ -444,7 +444,7 @@
             text: "⚠ Sign in needed",
             title: msg,
             borderColor: "#f87171",
-            color: "#fca5a5",
+            color: "#f19280",
             disabled: false,
           });
           showToast(`⚠ ${msg}`, "warn", 7000);
@@ -489,7 +489,7 @@
           text: `✓ Synced${lvl}`,
           title: fullSummary,
           borderColor: "#4ade80",
-          color: "#86efac",
+          color: "#99ce9a",
           disabled: false,
         });
         if (!bgMode) {
@@ -514,7 +514,7 @@
         text: "⚠ Sync failed",
         title: msg,
         borderColor: "#f87171",
-        color: "#fca5a5",
+        color: "#f19280",
         disabled: false,
       });
       if (!bgMode) {
@@ -625,9 +625,9 @@
     btn.dataset.pePlacement = placement;
     const baseStyle = {
       border: `1px solid ${uiState.borderColor}`,
-      background: "linear-gradient(180deg, #25201a 0%, #141210 100%)",
+      background: "#292722",
       color: uiState.color,
-      fontFamily: "system-ui, -apple-system, Segoe UI, sans-serif",
+      fontFamily: "Segoe UI, system-ui, sans-serif",
       fontSize: "13px",
       fontWeight: "600",
       whiteSpace: "nowrap",
@@ -650,7 +650,7 @@
         padding: "0 12px",
         marginLeft: needsMargin ? "8px" : "",
         height: refHeight >= 28 && refHeight <= 48 ? `${refHeight}px` : "36px",
-        borderRadius: "6px",
+        borderRadius: "1px",
         boxShadow: "none",
         flexShrink: "0",
       });
@@ -666,7 +666,7 @@
         padding: "10px 15px",
         marginLeft: "",
         height: "auto",
-        borderRadius: "9px",
+        borderRadius: "1px",
         boxShadow: "0 8px 24px rgba(0,0,0,0.55)",
         flexShrink: "",
       });

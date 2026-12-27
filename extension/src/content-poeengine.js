@@ -309,13 +309,13 @@
       // Copy candidate item straight to clipboard helper notice so the user can Ctrl+V in 1 step
       const banner = document.createElement("div");
       banner.style.cssText =
-        "position:fixed;bottom:16px;right:16px;z-index:99999;background:#161411;color:#f5d78c;border:1px solid #c89b3c;border-radius:10px;padding:12px 14px;font:13px/1.4 system-ui,sans-serif;box-shadow:0 10px 28px rgba(0,0,0,.6);max-width:340px;";
+        "position:fixed;bottom:16px;right:16px;z-index:99999;background:#161411;color:#f5d78c;border:1px solid #c89b3c;border-radius:1px;padding:12px 14px;font:13px/1.4 system-ui,sans-serif;box-shadow:0 10px 28px rgba(0,0,0,.6);max-width:340px;";
       banner.innerHTML =
-        `<div style="font-weight:700;margin-bottom:6px;">⚡ PoE Engine Trade Copilot</div>` +
-        `<div style="color:#d6d0c4;margin-bottom:8px;">Ready for exact PoB2 verification. Click below to copy the trade item and paste into the Trade Checker tab.</div>` +
+        `<div style="font:15px Georgia,serif;margin-bottom:6px;">PoE Engine Trade Copilot</div>` +
+        `<div style="color:#d6d0c4;margin-bottom:8px;">Copy the item, then paste it in Trade Checker to verify in PoB2.</div>` +
         `<div style="display:flex;gap:8px;">` +
-        `<button id="peCopyVerifyItem" style="flex:1;padding:6px 10px;border-radius:6px;border:1px solid #c89b3c;background:#2a2216;color:#f5d78c;font-weight:600;cursor:pointer;">Copy Trade Item</button>` +
-        `<button id="peDismissVerify" style="padding:6px 10px;border-radius:6px;border:1px solid #444;background:transparent;color:#aaa;cursor:pointer;">Dismiss</button>` +
+        `<button id="peCopyVerifyItem" style="flex:1;padding:6px 10px;border-radius:1px;border:1px solid #c89b3c;background:#2a2216;color:#f5d78c;font-weight:600;cursor:pointer;">Copy Trade Item</button>` +
+        `<button id="peDismissVerify" style="padding:6px 10px;border-radius:1px;border:1px solid #444;background:transparent;color:#aaa;cursor:pointer;">Dismiss</button>` +
         `</div>`;
       document.body.appendChild(banner);
       banner.querySelector("#peCopyVerifyItem")?.addEventListener("click", async () => {
