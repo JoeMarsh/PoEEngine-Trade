@@ -105,7 +105,7 @@ test("publish-cws.mjs fails clearly on missing env vars and invalid CLI args wit
 
     const partialEnv = {
       ...cleanEnvWithoutCws(),
-      CWS_PUBLISHER_ID: "9533e747-a0d2-4e66-b533-c778d0e364b4",
+      CWS_PUBLISHER_ID: "11111111-2222-3333-4444-555555555555",
       CWS_EXTENSION_ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       CWS_CLIENT_ID: "client-id-123",
     };
@@ -189,7 +189,7 @@ test("publishToCws exercises CWS API v2 OAuth + upload + publish flow and surfac
   const { tmpDir, zipPath } = buildTempZipCopy();
   const missingEnvFile = path.join(tmpDir, "nonexistent.env.cws");
   const baseEnv = {
-    CWS_PUBLISHER_ID: "9533e747-a0d2-4e66-b533-c778d0e364b4",
+    CWS_PUBLISHER_ID: "11111111-2222-3333-4444-555555555555",
     CWS_EXTENSION_ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     CWS_CLIENT_ID: "my-client-id",
     CWS_CLIENT_SECRET: "super-secret-value-do-not-leak",
@@ -205,16 +205,16 @@ test("publishToCws exercises CWS API v2 OAuth + upload + publish flow and surfac
       if (url.includes("oauth2.googleapis.com/token")) {
         return new Response(JSON.stringify({ access_token: "tok_123" }), { status: 200 });
       }
-      if (url.endsWith("/upload/v2/publishers/9533e747-a0d2-4e66-b533-c778d0e364b4/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:upload")) {
+      if (url.endsWith("/upload/v2/publishers/11111111-2222-3333-4444-555555555555/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:upload")) {
         assert.equal(init.method, "POST");
         assert.equal(init.headers.Authorization, "Bearer tok_123");
         return new Response(JSON.stringify({ uploadState: "IN_PROGRESS", crxVersion: EXT_MANIFEST.version }), { status: 200 });
       }
-      if (url.endsWith("/v2/publishers/9533e747-a0d2-4e66-b533-c778d0e364b4/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:fetchStatus")) {
+      if (url.endsWith("/v2/publishers/11111111-2222-3333-4444-555555555555/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:fetchStatus")) {
         assert.equal(init.method, "GET");
         return new Response(JSON.stringify({ lastAsyncUploadState: "SUCCEEDED" }), { status: 200 });
       }
-      if (url.endsWith("/v2/publishers/9533e747-a0d2-4e66-b533-c778d0e364b4/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:publish")) {
+      if (url.endsWith("/v2/publishers/11111111-2222-3333-4444-555555555555/items/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:publish")) {
         assert.equal(init.method, "POST");
         assert.deepEqual(JSON.parse(init.body), { publishType: "DEFAULT_PUBLISH" });
         return new Response(JSON.stringify({ state: "PENDING_REVIEW" }), { status: 200 });
