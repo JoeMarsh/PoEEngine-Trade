@@ -431,6 +431,7 @@ async function handleBuildSlotSearch(msg) {
     throw new Error(`No tradeable equipped item found for slot "${msg.slot}".`);
   }
   const spec = await buildUpgradeSearchUrl(slotInfo, activeBuild, {
+    instantBuyout: msg.instantBuyout === true,
     league: msg.league || settings.league,
     maxDivines: Number(msg.maxDivines || 0),
     maxPrice: msg.maxPrice != null ? Number(msg.maxPrice) : undefined,

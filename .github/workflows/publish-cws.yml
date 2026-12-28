@@ -83,6 +83,10 @@ jobs:
           PUBLISH_TARGET: ${{ inputs.publish_target || 'default' }}
         run: |
           ARGS=(--publish-target "$PUBLISH_TARGET")
+          # Only this release was approved to replace the preceding pending review.
+          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/tags/v0.3.4" ]; then
+            ARGS+=(--replace-pending 0.3.3)
+          fi
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" != "false" ]; then

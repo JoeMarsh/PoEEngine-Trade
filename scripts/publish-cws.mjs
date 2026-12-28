@@ -74,6 +74,9 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--dry-run") {
       opts.dryRun = true;
+    } else if (arg === "--replace-pending") {
+      opts.replacePending = argv[++i];
+      if (!/^\d+(?:\.\d+){1,3}$/.test(opts.replacePending)) throw new Error("Specify the exact pending version.");
     } else if (arg === "--no-publish") {
       opts.noPublish = true;
     } else if (arg === "--publish-target") {
@@ -303,6 +306,7 @@ export function buildCwsUrls(publisherId, extensionId) {
   const resource = `publishers/${pub}/items/${id}`;
   return {
     uploadUrl: `${CWS_API_ORIGIN}/upload/v2/${resource}:upload`,
+    cancelUrl: `${CWS_API_ORIGIN}/v2/${resource}:cancelSubmission`,
     itemStatusUrl: `${CWS_API_ORIGIN}/v2/${resource}:fetchStatus`,
     publishUrl: `${CWS_API_ORIGIN}/v2/${resource}:publish`,
   };
@@ -351,6 +355,38 @@ async function waitForUploadCompletion(urls, accessToken, fetchImpl, sleepImpl, 
     }
   }
   throw new Error("Upload remained IN_PROGRESS after polling; check Chrome Web Store Developer Dashboard.");
+}
+
+async function replacePendingReview(urls, token, expected, fetchImpl, sleepImpl, logger) {
+  const headers = { Authorization: `Bearer ${token}` };
+  async function status() {
+    const r = await fetchImpl(urls.itemStatusUrl, { method:"GET", headers });
+    if (!r.ok) throw new Error(`Store status check failed (HTTP ${r.status}).`);
+    const item = await r.json();
+    if (item.takenDown || item.lastAsyncUploadState === "IN_PROGRESS") {
+      throw new Error("Store item unavailable or upload already in progress.");
+    }
+    return item;
+  }
+  const current = await status();
+  const pending = current.submittedItemRevisionStatus;
+  if (!pending) {
+    logger.log("No review pending. Continuing without cancellation.");
+    return;
+  }
+  const channels = pending.distributionChannels;
+  if (pending.state !== "PENDING_REVIEW" || !Array.isArray(channels) || !channels.length ||
+      !channels.every(channel => channel.crxVersion === expected)) {
+    throw new Error("Cannot confirm the authorized pending version. No review cancelled.");
+  }
+  const result = await fetchImpl(urls.cancelUrl, {method:"POST", headers});
+  if (!result.ok) throw new Error(`Review cancellation failed (HTTP ${result.status}).`);
+  logger.log(`Cancelled pending review of v${expected}.`);
+  for (let i=0; i<6; i++) {
+    await sleepImpl(2000);
+    if (!(await status()).submittedItemRevisionStatus) return;
+  }
+  throw new Error("A submission is still present. Check store status before uploading.");
 }
 
 export async function publishToCws({
@@ -411,6 +447,13 @@ export async function publishToCws({
 
   logger.log(`Publishing ${pkg.manifest.name} v${pkg.manifest.version} (${pkg.sizeBytes.toLocaleString()} bytes) via CWS API v2...`);
   const accessToken = await fetchAccessToken(env, fetchImpl);
+  if (opts.replacePending) {
+    if (opts.noPublish || opts.publishTarget !== "default" ||
+        pkg.manifest.version.localeCompare(opts.replacePending, "en", {numeric:true}) <= 0) {
+      throw new Error("A replacement requires a newer release for default publication.");
+    }
+    await replacePendingReview(urls, accessToken, opts.replacePending, fetchImpl, sleepImpl, logger);
+  }
 
   // 1. Upload zip to existing Chrome Web Store item (API v2)
   const uploadResp = await fetchImpl(urls.uploadUrl, {
@@ -440,6 +483,9 @@ export async function publishToCws({
     throw new Error(`Upload rejected with uploadState=${uploadState}: ${detail}`);
   }
 
+  if (uploadResult.crxVersion && uploadResult.crxVersion !== pkg.manifest.version) {
+    throw new Error("The uploaded version does not match the release package.");
+  }
   logger.log(`Uploaded draft successfully (item=${env.CWS_EXTENSION_ID}, crxVersion=${uploadResult.crxVersion || pkg.manifest.version}, state=${uploadState}).`);
 
   if (opts.noPublish) {
@@ -485,6 +531,7 @@ function printUsage() {
       "",
       "Options:",
       "  --dry-run                                 Verify zip & manifest without calling network",
+      "  --replace-pending <version>               Cancel only that exact pending review before submitting a newer release",
       "  --publish-target <default|staged|trustedTesters>  Publish mode (default: default)",
       "  --zip <path>                              Explicit path to extension .zip",
       "  --cws-env <path>                          Optional local dotenv file (default: .env.cws)",

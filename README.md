@@ -6,6 +6,8 @@ Evaluate every listed item on PoE2 Trade against your actual character in `< 1 m
 
 ## Features
 
+- **Remember Instant Buyout.** Choose Instant Buyout on Trade or in Upgrade Hunter. Your slot searches and **Loosen Filter** use it until you choose another availability option or untick the box. This preference only filters results.
+
 - **Instant Inline Upgrade & Value Badges on `/trade2`:** Every trade card shows net **DPS %**, **EHP %**, **Value per Divine (`% / Div`)**, and flat Life / ES / Spirit / Resist deltas against your equipped item in that slot (automatically comparing both Ring 1 & Ring 2 or Weapon 1 & Weapon 2 to highlight the best slot).
 - **Build-Breaker Warnings:** Immediately flags items that drop Elemental/Chaos resistances below cap, lose required Str/Dex/Int attributes, or reduce Spirit.
 - **Hidden Craft & Rune Potential Preview:** Detects empty Rune/Soul Core sockets, missing quality, and open prefix/suffix slots and simulates socketing optimal Runes/Quality right inside WASM so you spot underpriced craftable steals.

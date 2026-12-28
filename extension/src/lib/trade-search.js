@@ -346,6 +346,7 @@ function buildPriceFilter(options) {
  * Build a native PoE2 `/trade2` weighted-sum search URL tailored to a specific slot & currency budget.
  */
 export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}) {
+  const status = { option: options.instantBuyout === true ? "securable" : "available" };
   const league = String(options.league || DEFAULT_POE2_LEAGUES[0]).trim() || "Standard";
   const priceSpec = buildPriceFilter(options);
   const mode = options.mode || "balanced";
@@ -379,7 +380,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
 
   if (targetUniqueName) {
     const query = {
-      status: { option: "available" },
+      status,
       name: targetUniqueName.replace(/^Foulborn\s+/i, "").trim(),
       filters: {},
       stats: [{ type: "and", filters: [] }],
@@ -580,7 +581,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   }
 
   const query = {
-    status: { option: "available" },
+    status,
     filters,
     stats: statGroups,
   };

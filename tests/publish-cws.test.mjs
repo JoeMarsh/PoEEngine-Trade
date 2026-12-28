@@ -234,6 +234,48 @@ test("publishToCws exercises CWS API v2 OAuth + upload + publish flow and surfac
     assert.equal(res.uploadResult.uploadState, "SUCCEEDED");
     assert.equal(res.publishResult.state, "PENDING_REVIEW");
 
+    // A replacement may only withdraw the requested revision, never any other submission.
+    const revision = (version, state = "PENDING_REVIEW") => ({
+      state, distributionChannels: [{crxVersion:version}],
+    });
+    const replace = async (revisions, cancelStatus = 200) => {
+      calls.length = 0;
+      return publishToCws({
+        opts: parseArgs(["--replace-pending", "0.3.3", "--zip", zipPath, "--cws-env", missingEnvFile]),
+        baseEnv, logger:silentLog, sleepImpl:async()=>{},
+        fetchImpl:async (url, init) => {
+          if (url.endsWith(":fetchStatus") && revisions.length) {
+            calls.push({url});
+            return Response.json({submittedItemRevisionStatus:revisions.shift()});
+          }
+          if (url.endsWith(":cancelSubmission")) {
+            calls.push({url});
+            assert.equal(init.method, "POST");
+            assert.equal(init.body, undefined);
+            return new Response(null,{status:cancelStatus});
+          }
+          return okFetch(url,init);
+        },
+      });
+    };
+    const previous = revision("0.3.3");
+    for (const other of [revision("0.3.4"),revision("0.3.3","STAGED"),
+        {state:"PENDING_REVIEW"},revision(undefined),
+        {...previous,distributionChannels:[{crxVersion:"0.3.3"},{crxVersion:"0.3.4"}]}]) {
+      await assert.rejects(replace([other]),/No review cancelled/);
+      assert.equal(calls.length,2);
+    }
+    await assert.rejects(replace([previous],403),/cancellation failed/);
+    assert.equal(calls.length,3);
+    await assert.rejects(replace(Array(7).fill(previous)),/still present/);
+    assert.equal(calls.filter(c=>c.url.endsWith(":cancelSubmission")).length,1);
+    assert.ok(!calls.some(c=>c.url.endsWith(":upload")));
+    await replace([undefined]);
+    assert.ok(!calls.some(c=>c.url.endsWith(":cancelSubmission")));
+    await replace([previous,previous,undefined]);
+    assert.deepEqual(calls.slice(1).map(c=>c.url.split(":").at(-1)),
+      ["fetchStatus","cancelSubmission","fetchStatus","fetchStatus","upload","fetchStatus","publish"]);
+
     // 2. OAuth failure reports HTTP status without leaking secrets
     const badAuthFetch = async () =>
       new Response(JSON.stringify({ error: "invalid_grant", error_description: "Token expired" }), {

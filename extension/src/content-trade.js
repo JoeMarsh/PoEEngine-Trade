@@ -56,6 +56,8 @@
 
   // Keep view preferences independent of scoring settings and the per-tab hunt.
   const SCORING_OPEN = "pe_scoring_open_v1";
+  const INSTANT_BUYOUT = "pe_instant_buyout_v1";
+  let instantBuyout;
   const OPEN_LISTINGS = "pe_open_listings_v1";
   const MAX_OPEN_LISTINGS = 50;
   let scoringOpen = false;
@@ -63,12 +65,16 @@
 
   async function restoreView() {
     try {
-      const prefs = await chrome.storage.local.get([SCORING_OPEN, OPEN_LISTINGS]);
+      const prefs = await chrome.storage.local.get([SCORING_OPEN, OPEN_LISTINGS, INSTANT_BUYOUT]);
+      if (instantBuyout == null && typeof prefs[INSTANT_BUYOUT] === "boolean") {
+        instantBuyout = prefs[INSTANT_BUYOUT];
+      }
       scoringOpen = prefs[SCORING_OPEN] === true;
       openListings = new Set(prefs[OPEN_LISTINGS] || []);
     } catch {
       // Keep using the in-memory view if storage is unavailable.
     }
+    adoptSelectedStatus();
   }
 
   async function saveView(key, value) {
@@ -77,6 +83,45 @@
     } catch {
       // The current tab can still remember open sections.
     }
+  }
+
+  function setInstantBuyout(enabled, persist = true) {
+    if (instantBuyout === enabled) return;
+    instantBuyout = enabled;
+    const toggle = document.getElementById("peInstantBuyout");
+    if (toggle) toggle.checked = enabled;
+    if (persist) saveView(INSTANT_BUYOUT, enabled);
+  }
+
+  // Only an explicit choice may replace a saved preference. Ignore defaults
+  // restored by Trade when it loads another search or redraws its filters.
+  function isInstantOption(option) {
+    return option?.value === "securable" ||
+      /^instant buy(?:out)?(?: only)?$/i.test((option?.textContent || "").trim());
+  }
+
+  function observeTradeStatus(event) {
+    const target = event.target;
+    if (!event.isTrusted || !target?.closest || target.closest("#pe-trade-copilot")) return;
+    if (event.type === "mousedown" && event.button !== 0) return;
+    if (event.type === "change") {
+      if (target.matches("select") && target.selectedOptions.length && Array.from(target.options).some(isInstantOption)) {
+        setInstantBuyout(isInstantOption(target.selectedOptions[0]));
+      }
+      return;
+    }
+    const menu = target.closest(".multiselect,[role=listbox]");
+    if (!menu) return;
+    const selected = event.type === "keydown"
+      ? event.key === "Enter" && menu.querySelector(".multiselect__option--highlight")
+      : target.closest(".multiselect__option,[role=option]");
+    if (selected && [...menu.querySelectorAll(".multiselect__option,[role=option]")].some(isInstantOption)) {
+      setInstantBuyout(isInstantOption(selected));
+    }
+  }
+
+  for (const type of ["change", "mousedown", "click", "keydown"]) {
+    document.addEventListener(type, observeTradeStatus, true);
   }
 
   function bindScoringPanel(root) {
@@ -847,9 +892,11 @@
       banner.querySelector("#peLoosenFilterBtn")?.addEventListener("click", async () => {
         const h = loosenOffer?.hunt;
         if (!h) return;
+        adoptSelectedStatus();
         const nextRelax = Number(Math.max(0.55, Number(h.relaxFactor || 1) * 0.72).toFixed(2));
         const resp = await safeSendMessage({
           type: "BUILD_SLOT_SEARCH_URL",
+          instantBuyout: instantBuyout === true,
           slot: h.slot,
           league: h.league || detectLeagueFromPath(),
           maxPrice: h.maxPrice,
@@ -1250,7 +1297,13 @@
         <div class="pe-budget-row">
           ${quickPresets.map((p) => `<button type="button" class="pe-chip-btn ${effCurrency === p.cur && (p.cur === "any" || effAmount === p.amt) ? "is-active" : ""}" data-pe-preset-amt="${p.amt}" data-pe-preset-cur="${p.cur}">${p.label}</button>`).join("")}
         </div>
-        ${levelFilterRow}
+        <div class="pe-hunt-filters">
+          ${levelFilterRow}
+          <label class="pe-level-toggle" title="Keep Instant Buyout for slot searches and Loosen Filter">
+            <input type="checkbox" id="peInstantBuyout" ${instantBuyout ? "checked" : ""} />
+            <span>Instant Buyout</span>
+          </label>
+        </div>
         <div class="pe-slot-list">${hunterListHtml}</div>
       </div>
 
@@ -1440,12 +1493,14 @@
       });
     });
 
+    root.querySelector("#peInstantBuyout")?.addEventListener("change", e => setInstantBuyout(e.target.checked));
     root.querySelector("#peEnforceMaxLevel")?.addEventListener("change", async (e) => {
       await updateSettings({ enforceMaxLevel: Boolean(e.target.checked) }, false);
     });
 
     const runSlotSearch = async (btn, openInNewTab) => {
       if (!root.querySelector("#peBudgetAmt").reportValidity()) return;
+      adoptSelectedStatus();
       const slot = btn.getAttribute("data-pe-hunt-slot");
       const charLvl = Number(state.activeBuild?.level || 0);
       const isLeveling = charLvl > 0 && charLvl <= 60;
@@ -1461,6 +1516,7 @@
       try {
         const resp = await safeSendMessage({
           type: "BUILD_SLOT_SEARCH_URL",
+          instantBuyout: instantBuyout === true,
           slot,
           league,
           maxPrice,
@@ -1579,6 +1635,7 @@
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (contextDead || area !== "local") return;
+      if (changes[INSTANT_BUYOUT]) setInstantBuyout(changes[INSTANT_BUYOUT].newValue === true, false);
       if (changes[SCORING_OPEN]) {
         scoringOpen = changes[SCORING_OPEN].newValue === true;
         const panel = document.getElementById("peScoring");
@@ -1654,5 +1711,10 @@
   });
 
   domObserver.observe(document.body, { childList: true, subtree: true });
+  function adoptSelectedStatus() {
+    if (instantBuyout == null && [...document.querySelectorAll("select option:checked,.multiselect__single")].some(isInstantOption)) {
+      setInstantBuyout(true);
+    }
+  }
   restoreView().then(() => initState(false));
 })();
