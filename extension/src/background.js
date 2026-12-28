@@ -213,7 +213,9 @@ async function handleImportBuild(msg) {
   } else if (kind.kind === "pobbin") {
     pobOrXml = await fetchPobbinCode(kind.id);
     meta.source = meta.source === "pob" ? "pobb.in" : meta.source;
-    meta.sourceUrl = kind.url;
+    if (!(meta.source === "poe.ninja" && classifyImportInput(meta.sourceUrl).kind === "poeninja")) {
+      meta.sourceUrl = kind.url;
+    }
   } else if (kind.kind === "poeninja") {
     pobOrXml = await fetchPoeNinjaPob(kind.url);
     meta.source = "poe.ninja";
@@ -491,8 +493,7 @@ if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
         tabId,
         {
           ok: false,
-          openedForLogin: true,
-          error: "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.",
+          error: "The opened tab did not reach your poe.ninja character. Check the page and retry.",
         },
         { showTab: true, windowId: tab?.windowId }
       );
@@ -541,12 +542,12 @@ async function syncPoeNinjaInBackground(activeBuild, srcUrl) {
             lastFetched: reply.lastFetched || "",
           };
         }
-        if (reply?.needsLogin) {
+        if (reply?.needsLogin || reply?.revealTab) {
           await revealTab(match.id, match.windowId);
           return {
             ok: false,
-            openedForLogin: true,
-            error: reply.error || "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.",
+            openedForLogin: Boolean(reply.needsLogin),
+            error: reply.error || "Check the character export on the opened poe.ninja tab.",
           };
         }
       } catch {
@@ -585,8 +586,7 @@ async function syncPoeNinjaInBackground(activeBuild, srcUrl) {
         bgTab.id,
         {
           ok: false,
-          openedForLogin: true,
-          error: "Opened poe.ninja tab - sign in or complete check, then click Refresh & Sync.",
+          error: "poe.ninja sync timed out. Check the opened tab and retry.",
         },
         { showTab: true, windowId: bgTab.windowId }
       );

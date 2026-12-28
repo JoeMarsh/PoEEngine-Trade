@@ -88,10 +88,61 @@
     return null;
   }
 
+  function copyButtons() {
+    return [...document.querySelectorAll("button,a,[role=button]")].filter(el =>
+      isVisibleElement(el) && /^copy (?:to )?pob2?(?: code)?$/i.test(
+        (el.textContent || el.ariaLabel || "").replace(/\s+/g," ").trim()));
+  }
+
+  function loginRequired() {
+    return !findNinjaRefreshButton() && !copyButtons().length && hasSignInPrompt();
+  }
+
+  // Only accept a reply during a requested export. Page events are untrusted.
+  function requestExport(button) {
+    return new Promise(resolve => {
+      function finish(value) {
+        clearTimeout(timer);
+        button.removeEventListener("pe-pob-result", receive);
+        resolve(value);
+      }
+      function receive(event) {
+        if (typeof event.detail === "string" && event.detail.length <= 153580 &&
+            /^[\w+/=-]{80,}$/.test(event.detail)) finish(event.detail);
+      }
+      const timer = setTimeout(() => finish(null), 1500);
+      button.addEventListener("pe-pob-result", receive);
+      button.dispatchEvent(new CustomEvent("pe-request-pob", {bubbles:true}));
+    });
+  }
+
+  async function validExport(code) {
+    if (!code || code.length > 153580) return false;
+    try {
+      const data = atob(code.replace(/-/g,"+").replace(/_/g,"/"));
+      const bytes = Uint8Array.from(data, c => c.charCodeAt(0));
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+      const reader = stream.getReader(), decoder = new TextDecoder();
+      let size = 0, xml = "";
+      for (;;) {
+        const {value,done} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 4000000) { await reader.cancel(); return false; }
+        xml += decoder.decode(value,{stream:true});
+      }
+      if (xml.includes("<!DOCTYPE")) return false;
+      const root = new DOMParser().parseFromString(xml + decoder.decode(),"application/xml").documentElement;
+      if (root.nodeName !== "PathOfBuilding2" || root.ownerDocument.doctype) return false;
+      const builds = root.querySelectorAll(":scope > Build");
+      return builds.length === 1 && /^(?:[1-9]\d?|100)$/.test(builds[0].getAttribute("level"));
+    } catch { return false; }
+  }
+
   function findNinjaRefreshButton() {
     const buttons = document.querySelectorAll("button");
     for (const b of buttons) {
-      if (b.id === BTN_ID) continue;
+      if (b.id === BTN_ID || !isVisibleElement(b)) continue;
       const txt = String(b.textContent || "").replace(/\s+/g, " ").trim();
       if (/^refresh/i.test(txt) && txt.length <= 36) {
         return b;
@@ -134,7 +185,7 @@
     if (!b) return false;
     if (b.disabled || b.getAttribute("aria-disabled") === "true") return true;
     const cls = String(b.className || "");
-    if (/\b(?:disabled|cursor-not-allowed|pointer-events-none)\b/i.test(cls)) return true;
+    if (/(?:^|\s)(?:disabled|cursor-not-allowed|pointer-events-none)(?:\s|$)/i.test(cls)) return true;
     try {
       const style = window.getComputedStyle(b);
       if (style.pointerEvents === "none" || style.cursor === "not-allowed") return true;
@@ -143,7 +194,9 @@
   }
 
   function isRefreshButtonOnCooldown(b) {
-    if (!b || isRefreshButtonSpinning(b)) return false;
+    if (!b) return false;
+    if (/refresh\s+cooldown/i.test(b.textContent)) return true;
+    if (isRefreshButtonSpinning(b)) return false;
     if (isRefreshButtonDisabled(b)) return true;
     const txt = String(b.textContent || "").replace(/\s+/g, " ").trim();
     if (/\b(?:wait|cooldown|ago)\b|\d+\s*[sm]\b|\d+\s*(?:sec|min)/i.test(txt)) return true;
@@ -398,23 +451,10 @@
         throw new Error("Extension updated - press F5 to refresh this tab.");
       }
 
+      const initialPath = window.location.pathname;
       const beforeCode = findPobCodeInPage();
       const beforeFetched = findLastFetchedValue();
       const refreshBtn = findNinjaRefreshButton();
-
-      if (bgMode && triggerNinjaRefresh && isProfilePage() && !refreshBtn && hasSignInPrompt()) {
-        const msg = "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.";
-        setUiState({
-          text: "⚠ Sign in needed",
-          title: msg,
-          borderColor: "#f87171",
-          color: "#f19280",
-          disabled: false,
-        });
-        showToast(`⚠ ${msg}`, "warn", 7000);
-        scheduleIdleReset(6000);
-        return { ok: false, needsLogin: true, error: msg };
-      }
 
       let refreshOutcome = { triggered: false, updated: false, onCooldown: false, cooldownNote: "" };
 
@@ -436,9 +476,22 @@
       }
 
       setUiState({ text: auto ? "↻ Auto-syncing..." : "↻ Syncing..." });
-      const input = findPobCodeInPage();
+      let input;
+      for (let attempt = 0; attempt < 9; attempt++) {
+        if (window.location.pathname !== initialPath) throw new Error("Character changed. Sync again.");
+        const buttons = copyButtons();
+        if (buttons.length > 1) throw new Error("More than one PoB export found. Open one character and retry.");
+        if (buttons.length && !isRefreshButtonDisabled(buttons[0])) {
+          const code = await requestExport(buttons[0]);
+          input = code || findPobCodeInPage();
+          break;
+        }
+        if (!buttons.length && (input = findPobCodeInPage())) break;
+        await sleep(200);
+      }
+      if (window.location.pathname !== initialPath) throw new Error("Character changed. Sync again.");
       if (!input) {
-        if (bgMode && (hasSignInPrompt() || isProfilePage())) {
+        if (bgMode && loginRequired()) {
           const msg = "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.";
           setUiState({
             text: "⚠ Sign in needed",
@@ -451,9 +504,13 @@
           scheduleIdleReset(6000);
           return { ok: false, needsLogin: true, error: msg };
         }
-        throw new Error("PoB code not loaded on page yet - wait a second and try again.");
+        throw new Error("PoB export unavailable. Wait for Copy PoB code, then click Refresh & Sync.");
       }
 
+      if (!/^https?:\/\/pobb\.in\//i.test(input) && !await validExport(input)) {
+        throw new Error("Invalid PoB2 export. Your saved character is unchanged.");
+      }
+      if (window.location.pathname !== initialPath) throw new Error("Character changed. Sync again.");
       const cleanUrl = window.location.href.replace(/#.*$/, "");
       const resp = await chrome.runtime.sendMessage({
         type: "IMPORT_BUILD",
@@ -521,7 +578,7 @@
         showToast(`⚠ ${msg}`, "warn", 6000);
       }
       scheduleIdleReset(5000);
-      return { ok: false, error: msg };
+      return { ok: false, error: msg, revealTab: bgMode };
     } finally {
       syncInFlight = false;
     }
@@ -534,8 +591,9 @@
       if (!isCharacterPage()) {
         sendResponse({
           ok: false,
-          needsLogin: true,
-          error: "Sign in to poe.ninja and open your character page.",
+          needsLogin: loginRequired(),
+          revealTab: true,
+          error: "Open the requested poe.ninja character page and retry.",
         });
         return false;
       }
@@ -578,8 +636,9 @@
       if (isBgMode) {
         notifyBgSyncDone({
           ok: false,
-          needsLogin: true,
-          error: "Sign in to poe.ninja in the opened tab, then click Refresh & Sync.",
+          needsLogin: loginRequired(),
+          revealTab: true,
+          error: "Open the requested poe.ninja character page and retry.",
         });
       }
       return;
@@ -589,9 +648,9 @@
     let codeSeenAt = 0;
     const poll = setInterval(async () => {
       const elapsed = Date.now() - start;
-      const foundCode = Boolean(findPobCodeInPage());
+      const foundCode = copyButtons().length > 0 || Boolean(findPobCodeInPage());
       const hasRefresh = Boolean(findNinjaRefreshButton());
-      const needsSignIn = hasSignInPrompt();
+      const needsSignIn = !foundCode && loginRequired();
 
       if (foundCode && !codeSeenAt) {
         codeSeenAt = Date.now();
@@ -613,8 +672,10 @@
         if (isBgMode) {
           notifyBgSyncDone({
             ok: false,
-            needsLogin: true,
-            error: "Opened poe.ninja tab - sign in or wait for page to load, then click Refresh & Sync.",
+            needsLogin: needsSignIn,
+            revealTab: true,
+            error: needsSignIn ? "Sign in to poe.ninja, then click Refresh & Sync."
+              : "PoB export not ready. Wait for Copy PoB code, then click Refresh & Sync.",
           });
         }
       }

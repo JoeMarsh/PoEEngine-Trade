@@ -1,6 +1,6 @@
 {
   "name": "poeengine-trade",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "description": "Chrome extension for Path of Exile 2 Trade that shows live DPS and survivability upgrades, catches broken resists, and finds your best gear buys.",
