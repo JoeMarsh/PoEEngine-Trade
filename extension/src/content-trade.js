@@ -13,6 +13,21 @@
   const apiCache = new Map();      // trade row id -> raw /api/trade2/fetch entry
   const evalCache = new Map();     // trade row id -> latest evaluation result
   const pendingIds = new Set();    // queued row ids waiting for next micro-batch
+  const preview = globalThis.pobRows;
+  let epoch = 0;
+  let resortTimer;
+  function clearComparisons() {
+    clearTimeout(resortTimer);
+    document.querySelectorAll(".pe-trade-strip").forEach(s=>s.remove());
+    document.querySelectorAll(".pe-trade-row-gem").forEach(r=>r.classList.remove("pe-trade-row-gem"));
+    evalCache.clear();
+  }
+  function invalidateScores() {
+    if (preview) clearComparisons();
+    epoch++;
+    evalCache.clear();
+    preview?.start(state.activeBuild?.pobCode);
+  }
   const rowOriginalOrder = new WeakMap();
   let nextOriginalIndex = 0;
 
@@ -374,7 +389,7 @@
       if (!id) continue;
       if (forceReeval || !evalCache.has(id)) {
         pendingIds.add(id);
-      } else {
+      } else if (!preview || !row.querySelector(".pe-trade-strip")) {
         renderRowBadge(row, evalCache.get(id));
       }
     }
@@ -383,14 +398,22 @@
 
   function scheduleBatchFlush() {
     if (flushTimer || !pendingIds.size) return;
-    flushTimer = setTimeout(flushBatch, 90);
+    flushTimer = setTimeout(flushBatch, preview ? 5 : 90);
   }
 
   async function flushBatch() {
     flushTimer = null;
     if (!pendingIds.size || !state.activeBuild) return;
 
-    const batchIds = Array.from(pendingIds).slice(0, 40);
+    const version = epoch;
+    const visible = new Set();
+    if (preview) for (const row of findTradeRows()) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > 0 && rect.top < innerHeight) visible.add(row.dataset.id);
+    }
+    const ids = Array.from(pendingIds);
+    if (preview) ids.sort((a,b) => Number(visible.has(b)) - Number(visible.has(a)));
+    const batchIds = ids.slice(0, preview && visible.has(ids[0]) ? 8 : 40);
     batchIds.forEach((id) => pendingIds.delete(id));
 
     const listings = [];
@@ -424,10 +447,16 @@
       forcedSlot,
     });
 
-    if (resp?.ok && resp.results) {
+    if (resp?.ok && resp.results && (!preview || (version === epoch && resp.activeBuildId === state.activeBuild?.id))) {
       for (const [id, res] of Object.entries(resp.results)) {
-        evalCache.set(id, res);
         const row = rowById.get(id);
+        if (preview) {
+          const sent = listings.find(entry => entry.id === id);
+          if (apiCache.get(id)?.item !== sent?.item || (row && (!row.isConnected || row.dataset.id !== id)) ||
+              evalCache.has(id)) continue; // An overlapping flush already owns this listing.
+        }
+        pendingIds.delete(id);
+        evalCache.set(id, res);
         if (row) renderRowBadge(row, res);
       }
       updateDrawerSummary(resp.totalMs, resp.simMs, resp.simTier);
@@ -461,6 +490,7 @@
   }
 
   function isDealGem(res) {
+    if (preview && !res?.pobMetric) return false;
     if (!res?.ok) return false;
     const minPct = Number(state.settings.liveAlertMinPct || 5);
     const maxDiv = dealMaxDivines();
@@ -652,7 +682,7 @@
     const simChip = buildCombatSimPill(res, state.settings.mode);
     const simDetailHtml = buildCombatSimDetailHtml(res.combatSim);
 
-    const exactChip = res.needsExactPob
+    const exactChip = !preview && res.needsExactPob
       ? `<span class="pe-pill pe-pill-exact" title="${esc((res.exactReasons || []).join("; "))}">Estimate</span>`
       : "";
 
@@ -695,7 +725,7 @@
         ${dealTag}
         ${cantEquipTag}
         ${guideTag}
-        <span class="pe-pill ${scoreTone}"><strong>${fmtSignedPct(score)}</strong></span>
+        <span class="pe-pill ${scoreTone}"><strong>${preview && !res.pobMetric ? "Est. " : ""}${fmtSignedPct(score)}</strong></span>
         <span class="pe-pill pe-pill-metrics">
           DPS <strong class="${dpsTone}">${fmtSignedPct(res.dpsPct)}</strong>
           · EHP <strong class="${ehpTone}">${fmtSignedPct(res.ehpPct)}</strong>
@@ -711,6 +741,27 @@
       ${detailHtml}
     `;
 
+    if (preview) {
+      const id = rowEl.dataset.id, version = epoch, source = apiCache.get(id);
+      preview.attach(rowEl, res, source, forcedSlot, async pob => {
+        const build = state.activeBuild;
+        const reply = await safeSendMessage({
+          type:"EVAL_ITEMS_BATCH", listings:[{id,item:source.item,listing:source.listing}],
+          pob, forcedSlot, buildId:build.id, updatedAt:build.updatedAt,
+          mode:state.settings.mode, combatSimTier:state.settings.combatSimTier,
+          exPerDivine:state.settings.exPerDivine, chaosPerDivine:state.settings.chaosPerDivine,
+        });
+        if (version !== epoch || !rowEl.isConnected || rowEl.dataset.id !== id ||
+            apiCache.get(id) !== source || evalCache.get(id) !== res) return;
+        const verified = reply?.results?.[id];
+        if (!verified?.pobMetric || reply.activeBuildId !== build.id) throw Error("Comparison unavailable");
+        evalCache.set(id,verified);
+        renderRowBadge(rowEl,verified);
+        updateDrawerSummary(reply.totalMs,reply.simMs,reply.simTier);
+        clearTimeout(resortTimer);
+        resortTimer = setTimeout(maybeAutoSortRows,80);
+      });
+    }
     const toggleBtn = strip.querySelector(".pe-toggle-detail");
     const detailEl = strip.querySelector(".pe-detail");
     const listingId = rowEl.dataset.id;
@@ -757,7 +808,7 @@
       const id = row.getAttribute("data-id");
       const r = evalCache.get(id);
       if (sortMode === "none") return -(rowOriginalOrder.get(row) ?? 0);
-      if (!r || !r.ok) return -1e12;
+      if (!r || !r.ok || (preview && !r.pobMetric)) return -1e12;
       const cantEquip = cannotEquip(r);
       const hasHighBreaker = (r.buildBreakers || []).some((w) => w.severity === "high" && w.code !== "req_level" && !w.code?.startsWith("req_"));
       const priceDiv = Number(r.price?.divineValue || 0);
@@ -774,13 +825,16 @@
 
       const equipOffset = (cantEquip ? -10000 : 0) + (hasHighBreaker ? -250 : 0);
       if (sortMode === "upgrade") return r.compositePct + cheapTie + equipOffset;
+      if (preview && sortMode === "sim" && !r.combatSim) return -1e11;
       if (sortMode === "sim") return (r.combatSim?.deltas?.simFitness ?? r.compositePct) + cheapTie + equipOffset;
       if (sortMode === "dps") return r.dpsPct + cheapTie + equipOffset;
       if (sortMode === "ehp") return r.ehpPct + cheapTie + equipOffset;
       return 0;
     };
 
-    rows.sort((a, b) => scoreFor(b) - scoreFor(a));
+    const sorted = rows.slice().sort((a, b) => scoreFor(b) - scoreFor(a));
+    if (sorted.every((row,i)=>rows[i]===row)) return;
+    rows.splice(0,rows.length,...sorted);
     for (const row of rows) {
       container.appendChild(row);
     }
@@ -858,9 +912,13 @@
       if (trigger) {
         hunt.gggSorted = true;
         saveLastHunt(hunt);
-        evalCache.clear();
-        pendingIds.clear();
         const label = hunt.recommendedGggSort === "dps" ? "DPS" : "Weighted Sum";
+        if (preview) {
+          setTransientSummary("Select " + label + " on Trade to sort matches in budget.",{durationMs:5500});
+          return;
+        }
+        invalidateScores();
+        pendingIds.clear();
         setTransientSummary(`Sorting ${totalMatched.toLocaleString()} matches by highest ${label} in budget...`, {
           isWarn: false,
           durationMs: 5500,
@@ -1093,11 +1151,13 @@
       return;
     }
     el.classList.remove("is-warn");
-    const scored = Array.from(evalCache.values()).filter((r) => r?.ok);
+    const scored = (preview ? findTradeRows().map(row=>evalCache.get(row.dataset.id)) : Array.from(evalCache.values()))
+      .filter((r) => r?.ok && (!preview || r.pobMetric));
     const upgrades = scored.filter((r) => r.compositePct > 0.5 && !cannotEquip(r)).length;
     const deals = scored.filter(isDealGem).length;
     const simNote = simTier && simMs != null ? ` · ⚔ ${simTier} ${simMs} ms` : "";
     el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}`;
+    if (preview) el.textContent = "PoB2 · " + el.textContent;
     el.title = lastMs ? `${lastMs} ms${simNote}` : "";
   }
 
@@ -1366,7 +1426,7 @@
       if (resp?.ok) {
         forcedSlot = "";
         state = { ...state, ...resp };
-        evalCache.clear();
+        invalidateScores();
         ensureDrawer();
         queueVisibleRows(true);
       }
@@ -1398,7 +1458,7 @@
 
     root.querySelector("#peSlotOverride")?.addEventListener("change", (e) => {
       forcedSlot = e.target.value;
-      evalCache.clear();
+      invalidateScores();
       queueVisibleRows(true);
     });
 
@@ -1577,7 +1637,7 @@
         const refreshed = await safeSendMessage({ type: "GET_STATE" });
         if (refreshed?.ok) state = { ...state, ...refreshed };
         activeDrawerTab = "hunter";
-        evalCache.clear();
+        invalidateScores();
         renderDrawer(root);
         queueVisibleRows(true);
       } catch (err) {
@@ -1603,7 +1663,7 @@
     await safeSendMessage({ type: "UPDATE_SETTINGS", settings: patch });
     ensureDrawer();
     if (rescore && !contextDead) {
-      evalCache.clear();
+      invalidateScores();
       queueVisibleRows(true);
     }
   }
@@ -1618,6 +1678,13 @@
     if (Array.isArray(msg.items)) {
       for (const entry of msg.items) {
         if (entry?.id) {
+          preview?.invalidate(entry.id);
+          if (preview) {
+            evalCache.delete(entry.id);
+            const row = document.querySelector('.resultset .row[data-id="'+CSS.escape(entry.id)+'"]');
+            row?.querySelector(".pe-trade-strip")?.remove();
+            row?.classList.remove("pe-trade-row-gem");
+          }
           apiCache.set(entry.id, entry);
           pendingIds.add(entry.id);
         }
@@ -1675,7 +1742,11 @@
   } catch {}
 
   async function initState(forceRescore = false) {
+    const version = ++epoch;
+    if (preview && forceRescore) {preview.reset(); clearComparisons();}
     const resp = await safeSendMessage({ type: "GET_STATE" });
+    if (preview && version !== epoch) return;
+    if (preview && !resp?.ok) return;
     if (resp?.ok) {
       if (state.activeBuild?.id !== resp.activeBuild?.id) forcedSlot = "";
       state = { ...state, ...resp };
@@ -1684,6 +1755,7 @@
     ensureDrawer();
     if (contextDead) return;
     if (forceRescore) evalCache.clear();
+    preview?.start(state.activeBuild?.pobCode);
     queueVisibleRows(forceRescore);
     inspectHuntResults();
   }
@@ -1693,6 +1765,10 @@
     let sawRow = false;
     let sawHeader = false;
     for (const m of mutations) {
+      if (preview && m.type === "attributes" && m.target.matches(".resultset .row")) {
+        m.target.querySelector(".pe-trade-strip")?.remove();
+        sawRow = true;
+      }
       for (const node of m.addedNodes) {
         if (node.nodeType !== 1) continue;
         if (node.matches?.(".row[data-id]") || node.querySelector?.(".row[data-id]")) {
@@ -1706,11 +1782,17 @@
         }
       }
     }
+    if (preview && (sawRow || mutations.some(m => m.removedNodes.length))) preview.prune();
     if (sawRow) queueVisibleRows(false);
     if (sawHeader) inspectHuntResults();
   });
 
-  domObserver.observe(document.body, { childList: true, subtree: true });
+  domObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    ...(preview ? { attributeFilter: ["data-id"] } : {}),
+  });
+
   function adoptSelectedStatus() {
     if (instantBuyout == null && [...document.querySelectorAll("select option:checked,.multiselect__single")].some(isInstantOption)) {
       setInstantBuyout(true);

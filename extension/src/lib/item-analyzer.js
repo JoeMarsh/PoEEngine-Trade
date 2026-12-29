@@ -367,6 +367,31 @@ function formatSimSnapshot(m) {
  * Run a single paired Common-Random-Numbers combat simulation batch (`baseline` + all candidates)
  * using `poe2_wasm_sim_combat_batch` and attach `res.combatSim` to each evaluated listing.
  */
+// Feed both halves of a comparison from the same PoB calculation. These are
+// absolute stats, including capped resistances and recovery after modifiers.
+function pobSimContext(s, key) {
+  const immune = s.Life <= 1.5 && s.EnergyShield > 100;
+  const hasRealMana = s.ManaCost > 0 && s.Mana > 0;
+  let flags = immune ? SIM_FLAGS.CHAOS_IMMUNE : 0;
+  if (s.sharedMindOverMatter === 100) flags |= SIM_FLAGS.MOM;
+  if (hasRealMana) flags |= SIM_FLAGS.REAL_MANA;
+  if (!s.Mana) flags |= SIM_FLAGS.BLOOD_MAGIC;
+  const row = {
+    dps:s[key], life:s.Life, es:s.EnergyShield, mana:s.Mana, armour:s.Armour, evasion:s.Evasion,
+    fireRes:s.FireResist, coldRes:s.ColdResist, lightningRes:s.LightningResist, chaosRes:s.ChaosResist,
+    physMaxHit:s.PhysicalMaximumHitTaken,
+    eleMaxHit:Math.min(s.FireMaximumHitTaken,s.ColdMaximumHitTaken,s.LightningMaximumHitTaken),
+    chaosMaxHit:immune ? 1e9 : s.ChaosMaximumHitTaken,
+    evadeChance:s.EvadeChance, blockChance:s.EffectiveBlockChance, spellBlockChance:s.EffectiveSpellBlockChance,
+    deflectChance:s.DeflectChance, lifeRegen:s.LifeRegenRecovery, esRecharge:s.EnergyShieldRecharge,
+    manaRegen:s.ManaRegenRecovery, manaCost:s.ManaCost ?? 0, speed:s.Speed,
+    moveMps:POE2_BASE_MOVE_MPS*s.EffectiveMovementSpeedMod, spiritUnreserved:s.SpiritUnreserved,
+  };
+  // The current WASM ABI has a binary Mind over Matter flag.
+  if (!Object.values(row).every(Number.isFinite) || ![0,100].includes(s.sharedMindOverMatter)) return null;
+  return {row,flags,hasRealMana};
+}
+
 export function attachCombatSimBatch(accel, buildProfile, evalItems, options = {}) {
   const items = (Array.isArray(evalItems) ? evalItems : []).filter((it) => it && it.ok);
   const tier = resolveCombatTier(buildProfile, options.combatSimTier || "auto");
@@ -376,20 +401,41 @@ export function attachCombatSimBatch(accel, buildProfile, evalItems, options = {
   }
 
   const modeCfg = SCORE_MODES[options.mode || "balanced"] || SCORE_MODES.balanced;
-  const baseCtx = buildCombatSimBaseline(buildProfile);
+  if (items.length > 1 && items.some(it=>it.pobMetric)) {
+    const parts = items.map(it=>attachCombatSimBatch(accel, buildProfile, [it], options));
+    return {ran:parts.some(p=>p.ran), tier, elapsedMs:parts.reduce((s,p)=>s+p.elapsedMs,0)};
+  }
+  const exact = items[0].pobMetric;
+  const pair = items[0]._simContext;
+  const baseCtx = exact ? pobSimContext(pair.base,exact) : buildCombatSimBaseline(buildProfile);
+  const next = exact && pobSimContext(pair.after,exact);
+  if (exact && (!baseCtx || !next)) {
+    delete items[0]._simContext;
+    items[0].simUnavailable = true;
+    return {ran:false, elapsedMs:0, tier};
+  }
   const simRows = [baseCtx.row];
   for (const it of items) {
-    simRows.push(buildCandidateSimRow(baseCtx, it));
+    simRows.push(next ? next.row : buildCandidateSimRow(baseCtx, it));
   }
 
-  const { results, elapsedMs } = accel.simCombatBatch(simRows, {
+  const config = {
     bossTrials: Number(options.bossTrials ?? 12),
     mapTrials: Number(options.mapTrials ?? 16),
     tierPreset: tier.preset,
     playstyle: modeCfg.playstyle,
     flags: baseCtx.flags,
     seed: Number(options.seed ?? 2026),
-  });
+  };
+  const split = next && next.flags !== baseCtx.flags;
+  const {results, elapsedMs: firstMs} = accel.simCombatBatch(split ? [baseCtx.row] : simRows, config);
+  let elapsedMs = firstMs;
+  if (split) {
+    const other = accel.simCombatBatch([next.row], {...config, flags:next.flags});
+    results.push(other.results[0]);
+    elapsedMs += other.elapsedMs;
+    baseCtx.hasRealMana ||= next.hasRealMana;
+  }
 
   const baseSnap = formatSimSnapshot(results[0]);
   const perItemMs = Number((elapsedMs / Math.max(1, items.length)).toFixed(2));
@@ -772,7 +818,7 @@ function sumAttributeMod(parsedItem, statName) {
 /**
  * Detect build-breaking regressions (resistance drops below cap, missing attributes, Spirit loss, level req).
  */
-export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile) {
+export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile, pair) {
   const warnings = [];
   const res = buildProfile?.resistances || {
     fire: buildProfile?.stats?.fire_res ?? 75,
@@ -793,13 +839,14 @@ export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile
 
   for (const [elem, delta, curRes, overcap] of eleChecks) {
     if (delta < 0) {
-      const effectiveTotal = curRes + overcap + delta;
-      if (effectiveTotal < 75) {
+      const effectiveTotal = pair?.after[elem+"Resist"] ?? curRes + overcap + delta;
+      const cap = pair?.after[elem+"ResistMax"] ?? 75;
+      if (effectiveTotal < cap) {
         warnings.push({
           severity: effectiveTotal < 65 ? "high" : "medium",
           code: `res_${elem.toLowerCase()}`,
           label: `${elem} Res → ${Math.round(effectiveTotal)}%`,
-          detail: `Loses ${Math.abs(Math.round(delta))}% ${elem} Resistance (drops below 75% cap).`,
+          detail: `Loses ${Math.abs(Math.round(delta))}% ${elem} Resistance (drops below ${cap}% cap).`,
         });
       }
     }
@@ -807,7 +854,7 @@ export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile
 
   const dChaos = Number(evalRes?.d_chaos_res || 0);
   if (dChaos <= -15) {
-    const nextChaos = Math.round((res.chaos || 0) + (res.chaosOvercap || 0) + dChaos);
+    const nextChaos = Math.round(pair?.after.ChaosResist ?? (res.chaos || 0) + (res.chaosOvercap || 0) + dChaos);
     warnings.push({
       severity: nextChaos < 25 ? "medium" : "low",
       code: "res_chaos",
@@ -817,7 +864,7 @@ export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile
   }
 
   const dSpirit = Number(evalRes?.d_spirit || 0);
-  if (dSpirit < 0) {
+  if (dSpirit < 0 && (!pair || pair.after.SpiritUnreserved < 0)) {
     warnings.push({
       severity: "high",
       code: "spirit_loss",
@@ -835,10 +882,12 @@ export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile
     ["Int", "Int", Number(req.int || 0), attrs.int, attrs.reqInt],
   ];
 
-  for (const [label, statKey, itemReq, curVal, buildReq] of attrList) {
+  for (const [label, statKey, itemReq, current, required] of attrList) {
+    const curVal = pair?.base[label] ?? current;
+    const buildReq = pair ? pair.after["Req"+label] : required;
     const oldAttr = sumAttributeMod(oldParsed, statKey);
     const newAttr = sumAttributeMod(candParsed, statKey);
-    const delta = newAttr - oldAttr;
+    const delta = pair ? pair.after[label] - curVal : newAttr - oldAttr;
 
     if (curVal !== null && curVal !== undefined && Number.isFinite(curVal)) {
       const nextVal = curVal + delta;
@@ -849,7 +898,7 @@ export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile
           label: `Needs ${itemReq} ${label} (have ${Math.round(nextVal)})`,
           detail: `Cannot equip without +${Math.ceil(itemReq - nextVal)} more ${label}.`,
         });
-      } else if (delta < 0 && buildReq && nextVal < buildReq) {
+      } else if ((pair || delta < 0) && buildReq && nextVal < buildReq) {
         warnings.push({
           severity: "high",
           code: `gem_req_${label.toLowerCase()}`,
@@ -974,6 +1023,20 @@ function buildCraftedVariantText(baseText, candParsed, meta, buildProfile) {
 /**
  * Evaluate a single trade listing against a user's build profile using `poe2_accel.wasm`.
  */
+function pobDeltas({base,after},key) {
+  const delta = k => after[k]-base[k];
+  const values = {
+    dps_pct_change:100*delta(key)/base[key], ehp_pct_change:100*delta("TotalEHP")/base.TotalEHP,
+    d_life_flat:delta("Life"), d_es_flat:delta("EnergyShield"), d_evasion_flat:delta("Evasion"),
+    d_armour_flat:delta("Armour"), d_mana_regen:delta("ManaRegenRecovery"), d_spirit:delta("Spirit"),
+    d_fire_res:delta("FireResist"), d_cold_res:delta("ColdResist"), d_lightning_res:delta("LightningResist"),
+    d_chaos_res:delta("ChaosResist"), moveSpeed:100*delta("EffectiveMovementSpeedMod"),
+  };
+  if (!(base[key]>0 && base.TotalEHP>0 && after[key]>=0 && after.TotalEHP>=0) ||
+      !Object.values(values).every(Number.isFinite)) throw Error("Incomplete comparison");
+  return values;
+}
+
 export function evaluateListingForBuild(accel, listing, buildProfile, options = {}) {
   const mode = options.mode || "balanced";
   const rateOverrides = {
@@ -1028,6 +1091,12 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     }
   }
 
+  const pob = options.pob;
+  const metric = pob && (pob.base.FullDPS > 0 ? "FullDPS" : "CombinedDPS");
+  if (pob) {
+    candidateSlots = pob.changes.map(c=>c.slot).filter(s=>s && (!forcedSlot || s===forcedSlot));
+    if (!candidateSlots.length) throw Error("No matching active slot");
+  }
   const slotsToTest = candidateSlots.length ? candidateSlots : [""];
   const baseStats = buildProfile?.stats || {};
   const isAttack = Number(baseStats.is_attack ?? 1) !== 0;
@@ -1039,20 +1108,23 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     const oldText = equipped?.raw || "";
     const oldParsed = slotName ? (parsedBySlot.get(slotName) || (oldText ? accel.parseItem(oldText) : null)) : null;
 
-    const evalRes = accel.evaluateUpgrade({
+    const pair = pob && {base:pob.base, after:pob.changes.find(c=>c.slot===slotName).after};
+    const evalRes = pair ? pobDeltas(pair,metric) : accel.evaluateUpgrade({
       ...baseStats,
       candidate_item: rawText,
       old_item: oldText,
     });
 
-    const weaponPreview = computeWeaponSwapPreview(evalRes, oldParsed, isAttack);
-    const netDpsPct = weaponPreview.active
+    const weaponPreview = pair ? {active:false} : computeWeaponSwapPreview(evalRes, oldParsed, isAttack);
+    const netDpsPct = pair ? evalRes.dps_pct_change : weaponPreview.active
       ? Number(weaponPreview.combinedDpsPct.toFixed(2))
       : Number(Number(evalRes.dps_pct_change || 0).toFixed(2));
-    const netEhpPct = Number(Number(evalRes.ehp_pct_change || 0).toFixed(2));
-    const compositePct = computeCompositeScore(netDpsPct, netEhpPct, mode);
+    const netEhpPct = pair ? evalRes.ehp_pct_change : Number(Number(evalRes.ehp_pct_change || 0).toFixed(2));
+    const weights = SCORE_MODES[mode] || SCORE_MODES.balanced;
+    const compositePct = pair ? netDpsPct*weights.dpsWeight + netEhpPct*weights.ehpWeight
+      : computeCompositeScore(netDpsPct, netEhpPct, mode);
 
-    const buildBreakers = detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile);
+    const buildBreakers = detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile, pair);
 
     // Light penalty for ranking when comparing Ring 1 vs Ring 2 so we prefer the ring that doesn't break caps
     const breakerPenalty = buildBreakers.reduce(
@@ -1061,8 +1133,10 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     );
     const slotRankScore = compositePct - breakerPenalty;
 
-    if (!bestResult || slotRankScore > bestResult._slotRankScore) {
+    const blocked = Boolean(pair && buildBreakers.some(w=>w.code.includes("req_")));
+    if (!bestResult || (bestResult.blocked !== blocked ? !blocked : slotRankScore > bestResult._slotRankScore)) {
       bestResult = {
+        blocked, pair,
         _slotRankScore: slotRankScore,
         slotName,
         equipped,
@@ -1080,7 +1154,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
 
   // Optional craft / socket / quality potential simulation (runs in < 1 ms!)
   let craftPotential = null;
-  if (!meta.corrupted && !meta.mirrored && !candParsed.corrupted && !candParsed.mirrored) {
+  if (!pob && !meta.corrupted && !meta.mirrored && !candParsed.corrupted && !candParsed.mirrored) {
     const openAffixNotes = [];
     if (meta.openPrefixes > 0) openAffixNotes.push(`${meta.openPrefixes} open prefix${meta.openPrefixes > 1 ? "es" : ""}`);
     if (meta.openSuffixes > 0) openAffixNotes.push(`${meta.openSuffixes} open suffix${meta.openSuffixes > 1 ? "es" : ""}`);
@@ -1146,7 +1220,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     : (Array.isArray(candParsed.unrecognized_lines) ? candParsed.unrecognized_lines : []);
   const meaningfulUnrec = rawUnrec.filter((line) => !COSMETIC_MOD_RE.test(String(line || "").trim()));
   const hasRealUnrec = meaningfulUnrec.length > 0;
-  const needsExactPob = Boolean(bestResult.evalRes.needs_oracle || hasRealUnrec);
+  const needsExactPob = !pob && Boolean(bestResult.evalRes.needs_oracle || hasRealUnrec);
   const exactReasons = needsExactPob
     ? explainExactCheckReasons(
         { ...bestResult.evalRes, has_unrecognized: hasRealUnrec, unrecognized_lines: meaningfulUnrec },
@@ -1199,7 +1273,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
       coldRes: Math.round(Number(bestResult.evalRes.d_cold_res || 0)),
       lightningRes: Math.round(Number(bestResult.evalRes.d_lightning_res || 0)),
       chaosRes: Math.round(Number(bestResult.evalRes.d_chaos_res || 0)),
-      moveSpeed: Math.round(candExtra.moveSpeedPct - oldExtra.moveSpeedPct),
+      moveSpeed: Math.round(bestResult.evalRes.moveSpeed ?? candExtra.moveSpeedPct - oldExtra.moveSpeedPct),
     },
     weaponPreview: bestResult.weaponPreview,
     buildBreakers: bestResult.buildBreakers,
@@ -1210,7 +1284,8 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     exactReasons,
     unrecognizedLines: meaningfulUnrec,
     elapsedMs: bestResult.evalRes.elapsedMs,
-    _simContext: {
+    ...(pob ? {pobMetric:metric} : {}),
+    _simContext: bestResult.pair || {
       dMoveSpeedPct: candExtra.moveSpeedPct - oldExtra.moveSpeedPct,
       dSpeedIncPct: candExtra.speedIncPct - oldExtra.speedIncPct,
       dManaFlat: candExtra.manaFlat - oldExtra.manaFlat,

@@ -337,7 +337,11 @@ async function handleEvalBatch(msg) {
   const accel = await getWasmAccel();
   const { stage: guideStage } = resolveActiveGuideStage(guides, builds, activeBuild, settings, accel);
   const listings = Array.isArray(msg.listings) ? msg.listings : [];
+  const verified = globalThis.previewSingle && msg.pob && listings.length === 1;
+  if (verified && (msg.buildId !== activeBuild.id || msg.updatedAt !== activeBuild.updatedAt))
+    return {ok:false,error:"Build changed"};
   const opts = {
+    pob: verified ? msg.pob : null,
     mode: msg.mode || settings.mode,
     combatSimTier: msg.combatSimTier || settings.combatSimTier || "auto",
     exPerDivine: Number(msg.exPerDivine || settings.exPerDivine || 150),
@@ -402,6 +406,19 @@ async function handleEvalSingle(msg) {
     };
   }
 
+  const start = performance.now();
+  let pob;
+  if (globalThis.previewSingle && activeBuild?.pobCode && !msg.equippedItemText) {
+    try {
+      const r = await globalThis.previewSingle(profile.pobCode,msg.candidateItemText);
+      if (r?.changes?.some(c=>!msg.forcedSlot || c.slot === msg.forcedSlot)) pob = r;
+    } catch {}
+    const current = await readStorage();
+    const now = current.builds.find(b=>b.id===current.activeId) || current.builds[0];
+    if (now?.pobCode !== profile.pobCode || now?.id !== profile.id || now.updatedAt !== profile.updatedAt ||
+        current.settings.mode !== settings.mode || current.settings.combatSimTier !== settings.combatSimTier)
+      return {ok:false,error:"Build changed. Compare again."};
+  }
   const result = evaluateListingForBuild(
     accel,
     { id: "quick", itemText: msg.candidateItemText || "", price: msg.price || null },
@@ -409,11 +426,16 @@ async function handleEvalSingle(msg) {
     {
       mode: msg.mode || settings.mode,
       combatSimTier: settings.combatSimTier || "auto",
+      pob,
       includeCombatSim: Boolean(activeBuild),
       exPerDivine: Number(settings.exPerDivine || 150),
       forcedSlot: msg.equippedItemText ? (activeBuild ? "Custom Equipped" : "Equipped") : (msg.forcedSlot || ""),
     }
   );
+  if (globalThis.previewSingle) {
+    result.preview = true;
+    result.elapsedMs = Math.round(performance.now()-start);
+  }
   return { ok: true, result };
 }
 

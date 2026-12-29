@@ -1,8 +1,8 @@
 # PoE Engine Trade Copilot (Path of Exile 2 Chrome Extension)
 
-Open-source Chrome / Chromium extension for [`pathofexile.com/trade2`](https://www.pathofexile.com/trade2) powered by PoE Engine's local compiled Rust WebAssembly evaluator (`poe2_accel.wasm`).
+Trade Copilot checks items on PoE2 Trade using a bundled Path of Building 2 calculator. Rust WebAssembly supplies early estimates, crafting suggestions, search weights and combat trials. PoB2 checks complete copies against the active export, prioritizing visible rows. **PoB2 Full** uses Full DPS, **PoB2 Main** uses Combined DPS. Both use PoB2 EHP. Unsupported copies and custom old items remain estimates. The first calculation may take several seconds.
 
-Evaluate every listed item on PoE2 Trade against your actual character in `< 1 ms` per item — with zero cookie access, zero tracking, and zero external API spam.
+The popup offers an optional connection to a local Overlay with Trade sync enabled. Use its port and pairing token, grant localhost access, then reload Trade. Only matching exports and calculator revisions share a worker. For lower memory use while paired, clear **Help Overlay with large searches** and reload Trade. If the connection fails, the bundled calculator takes over. Choose **Browser only** to revoke access and reload Trade.
 
 ## Features
 
@@ -28,21 +28,17 @@ Evaluate every listed item on PoE2 Trade against your actual character in `< 1 m
 
 ## Install (Load Unpacked in Chrome / Edge / Brave)
 
-1. Clone this repo (or download a release zip).
-2. Ensure `extension/wasm/poe2_accel.wasm` is synced:
-   ```bash
-   npm run sync
-   # Or fetch the latest verified WASM binary from poeengine.com without a local engine checkout:
-   npm run sync:remote
-   ```
-3. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
+1. Extract the release ZIP, or build it locally using the steps below.
+2. Open Chrome's Extensions page and enable Developer mode.
+3. Choose **Load unpacked** and select the extracted directory or the local build in **dist/pob-lab**.
 4. Import your build via the toolbar popup (or visit `poe.ninja` / `poeengine.com` and click Sync), then open `https://www.pathofexile.com/trade2`.
 
 ## Development & Patch-Day Sync
 
-Zero external npm dependencies (requires Node.js 20+):
+Use Node 22+, Python 3.12+ with the engine dependencies, and local Git clones containing both revisions pinned in scripts/stage-hybrid.py. Set POE_ENGINE and POB_ROOT to override the default sibling engine and its vendored PoB checkout. Set PYTHON to the engine environment's Python executable.
 
 ```bash
+npm ci --ignore-scripts
 # Sync poe2_accel.wasm + manifest from sibling PoEEngine-Web / Pathofexile2BuildEngine checkout
 npm run sync
 

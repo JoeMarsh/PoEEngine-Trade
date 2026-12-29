@@ -34,6 +34,32 @@ function buildTempZipCopy() {
   return { tmpDir, zipPath: copyPath };
 }
 
+test("the release keeps both character sync and the offline PoB2 calculator", () => {
+  const { tmpDir, zipPath } = buildTempZipCopy();
+  try {
+    const { manifest, zipBytes } = verifyZipPackage({ zipPath });
+    const scripts = manifest.content_scripts;
+    const trade = scripts.find(s => s.js.includes("src/content-trade.js"));
+    assert.deepEqual(trade.js, ["lab/rows.js", "src/content-trade.js"]);
+    const ninja = scripts.find(s => s.js.includes("src/ninja-export.js"));
+    assert.equal(ninja.world, "MAIN");
+    assert.equal(ninja.run_at, "document_start");
+    assert.ok(scripts.some(s => s.js.includes("src/content-poeninja.js")));
+    assert.deepEqual(manifest.permissions.sort(), ["offscreen", "storage"]);
+    assert.deepEqual(manifest.optional_host_permissions, ["http://127.0.0.1/*"]);
+    assert.deepEqual(manifest.host_permissions, EXT_MANIFEST.host_permissions);
+
+    // Rename an entry in this temporary ZIP's directory to simulate a missing calculator.
+    const nameOffset = zipBytes.lastIndexOf("lab/pob.gz");
+    assert.ok(nameOffset > 0);
+    zipBytes.write("lab/bad.gz", nameOffset);
+    fs.writeFileSync(zipPath, zipBytes);
+    assert.throws(() => verifyZipPackage({ zipPath }), /missing required file "lab\/pob\.gz"/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 function cleanEnvWithoutCws() {
   const env = { ...process.env };
   delete env.CWS_PUBLISHER_ID;

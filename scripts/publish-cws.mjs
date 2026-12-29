@@ -240,7 +240,13 @@ export function verifyZipPackage({
   const zipBytes = fs.readFileSync(resolvedZip);
   const entries = readZipEntries(zipBytes);
 
-  for (const requiredEntry of ["manifest.json", "wasm/poe2_accel.wasm", "wasm/wasm-manifest.json"]) {
+  for (const requiredEntry of [
+    "manifest.json", "wasm/poe2_accel.wasm", "wasm/wasm-manifest.json",
+    "src/ninja-export.js", "src/content-poeninja.js", "src/content-trade.js",
+    "lab/controller.js", "lab/connect.js", "lab/rows.js", "lab/offscreen.html",
+    "lab/pool.js", "lab/worker.js", "lab/runtime.js", "lab/glue.wasm", "lab/index.js",
+    "lab/compare.lua", "lab/pob.gz", "lab/comparison-version.json",
+  ]) {
     if (!entries.has(requiredEntry)) {
       throw new Error(`Release zip is missing required file "${requiredEntry}".`);
     }
@@ -257,7 +263,7 @@ export function verifyZipPackage({
 
   const sha256 = crypto.createHash("sha256").update(zipBytes).digest("hex");
   return {
-    manifest,
+    manifest: zippedManifest,
     zipPath: resolvedZip,
     zipBytes,
     sizeBytes: zipBytes.length,

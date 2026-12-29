@@ -66,10 +66,39 @@ jobs:
             const next = bump(man.version || pkg.version || "0.3.0");
             pkg.version = next;
             man.version = next;
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            lock.version = lock.packages[""].version = next;
+            fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
             fs.writeFileSync("extension/manifest.json", JSON.stringify(man, null, 2) + "\n");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `next_version=${next}\nengine_version=${wm.engineVersion || "unknown"}\n`);
           '
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          repository: JoeMarsh/Pathofexile2BuildEngine
+          ref: 9af6a1d6f65ce78c434d6ba45a7c25b7dd7df56f
+          path: .deps/engine
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          repository: JoeMarsh/PathOfBuilding-PoE2
+          ref: 619b4e80d4c8e90079dd3c6d21d6815f825445a8
+          path: .deps/pob
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install pinned browser VM and packager dependencies
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          npm ci --ignore-scripts
+          python -m pip install ./.deps/engine
+          echo "POE_ENGINE=$GITHUB_WORKSPACE/.deps/engine" >> "$GITHUB_ENV"
+          echo "POB_ROOT=$GITHUB_WORKSPACE/.deps/pob" >> "$GITHUB_ENV"
 
       - name: Run unit & WASM integration tests
         if: steps.diff.outputs.changed == 'true'
@@ -85,7 +114,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add extension/wasm/ package.json extension/manifest.json
+          git add extension/wasm/ package.json package-lock.json extension/manifest.json
           git commit -m "Sync poe2_accel.wasm from PoE Engine v${{ steps.ver.outputs.engine_version }} (extension v${{ steps.ver.outputs.next_version }})"
           git push origin HEAD:main
           if [ "${{ inputs.auto_tag }}" = "true" ]; then

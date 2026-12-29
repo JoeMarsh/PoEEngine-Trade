@@ -27,7 +27,7 @@ const instant = {value:"securable",textContent:"Instant Buyout"};
 const available = {value:"available",textContent:"Available"};
 const key = "pe_instant_buyout_v1";
 
-async function tab(storage, initial = available) {
+async function tab(storage, initial = available, pobRows = undefined) {
   const toggle = {checked:false}, events = {};
   const window = {addEventListener() {}};
   const document = {
@@ -41,7 +41,7 @@ async function tab(storage, initial = available) {
   }};
   runInNewContext(script.replace("restoreView().then(() => initState(false));",
     "window.read = () => instantBuyout; window.set = setInstantBuyout; window.ready = restoreView();"), {
-    window,document,chrome,MutationObserver:class {observe(){}},
+    window,document,chrome,pobRows,MutationObserver:class {observe(_, options){ events.observer = options; }},
   });
   await window.ready;
   const select = (choice, isTrusted=true) => events.change({
@@ -50,6 +50,15 @@ async function tab(storage, initial = available) {
   });
   return {window,events,toggle,select};
 }
+
+test("hybrid rows still observe reused listings and adopt Instant Buyout", async () => {
+  const hybrid = await tab({}, instant, {});
+  assert.equal(hybrid.window.read(), true);
+  assert.deepEqual([...hybrid.events.observer.attributeFilter], ["data-id"]);
+  assert.equal(hybrid.events.observer.childList, true);
+  assert.equal(hybrid.events.observer.subtree, true);
+  assert.equal((await tab({})).events.observer.attributeFilter, undefined);
+});
 
 test("explicit Instant Buyout and opt-out persist across tabs and page defaults", async () => {
   const storage = {};

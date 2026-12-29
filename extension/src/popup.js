@@ -1,3 +1,4 @@
+let quickGeneration = 0;
 // Toolbar popup controller for PoE Engine Trade Copilot.
 
 const $ = (id) => document.getElementById(id);
@@ -130,6 +131,7 @@ $("btnImport")?.addEventListener("click", async () => {
 });
 
 $("btnQuickEval")?.addEventListener("click", async () => {
+  const generation = ++quickGeneration;
   const candidateItemText = $("quickCandInput").value.trim();
   const equippedItemText = $("quickOldInput").value.trim();
   const out = $("quickResult");
@@ -147,6 +149,11 @@ $("btnQuickEval")?.addEventListener("click", async () => {
       candidateItemText,
       equippedItemText,
     });
+    if (generation !== quickGeneration || $("quickCandInput").value.trim() !== candidateItemText ||
+        $("quickOldInput").value.trim() !== equippedItemText) {
+      if (generation === quickGeneration) out.hidden = true;
+      return;
+    }
     const r = resp?.result;
     if (!resp?.ok || !r?.ok) throw new Error(resp?.error || r?.error || "Evaluation failed");
 
@@ -170,7 +177,7 @@ $("btnQuickEval")?.addEventListener("click", async () => {
     out.innerHTML = `
       <div class="build-title">${esc(r.itemName)} ${r.matchedSlot ? `<span class="muted">(vs ${esc(r.matchedSlot)}${r.oldItemName ? " · " + esc(r.oldItemName) : ""})</span>` : ""}</div>
       <div class="stat-chips">
-        <span class="chip ${cls}"><strong>Overall ${fmtSignedPct(r.compositePct)}</strong></span>
+        <span class="chip ${cls}"><strong>${r.pobMetric ? "PoB2 " : r.preview ? "Est. " : ""}Overall ${fmtSignedPct(r.compositePct)}</strong></span>
         <span class="chip">DPS ${fmtSignedPct(r.dpsPct)}</span>
         <span class="chip">EHP ${fmtSignedPct(r.ehpPct)}</span>
         <span class="chip muted">${r.elapsedMs} ms</span>

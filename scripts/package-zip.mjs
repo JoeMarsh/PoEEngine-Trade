@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency Chrome Web Store / unpacked release zip packager.
- * Packs `extension/` into `dist/poeengine-trade-v<version>.zip` using standard DEFLATE ZIP format.
+ * Stages offline PoB2 and packs `dist/pob-lab/` into `dist/poeengine-trade-v<version>.zip` using standard DEFLATE ZIP format.
  */
 
 import fs from "node:fs";
@@ -11,7 +11,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const EXT_DIR = path.join(REPO_ROOT, "extension");
+import { execFileSync } from "node:child_process";
+const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+execFileSync(python, ["-B", path.join(__dirname, "stage-hybrid.py")], {stdio:"inherit"});
+const EXT_DIR = path.join(REPO_ROOT, "dist/pob-lab");
 const DIST_DIR = path.join(REPO_ROOT, "dist");
 
 const CRC_TABLE = (() => {

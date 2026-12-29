@@ -41,6 +41,28 @@ jobs:
       - name: Verify bundled WASM integrity and exports
         run: node scripts/sync-wasm.mjs --verify-only
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JoeMarsh/Pathofexile2BuildEngine
+          ref: 9af6a1d6f65ce78c434d6ba45a7c25b7dd7df56f
+          path: .deps/engine
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JoeMarsh/PathOfBuilding-PoE2
+          ref: 619b4e80d4c8e90079dd3c6d21d6815f825445a8
+          path: .deps/pob
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install pinned browser VM and packager dependencies
+        run: |
+          npm ci --ignore-scripts
+          python -m pip install ./.deps/engine
+          echo "POE_ENGINE=$GITHUB_WORKSPACE/.deps/engine" >> "$GITHUB_ENV"
+          echo "POB_ROOT=$GITHUB_WORKSPACE/.deps/pob" >> "$GITHUB_ENV"
+
       - name: Run unit & WASM integration tests
         run: node --test tests/*.test.mjs
 
@@ -83,10 +105,6 @@ jobs:
           PUBLISH_TARGET: ${{ inputs.publish_target || 'default' }}
         run: |
           ARGS=(--publish-target "$PUBLISH_TARGET")
-          # Only this release was approved to replace the preceding pending review.
-          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/tags/v0.3.4" ]; then
-            ARGS+=(--replace-pending 0.3.3)
-          fi
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" != "false" ]; then
