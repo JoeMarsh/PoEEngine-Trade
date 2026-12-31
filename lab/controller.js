@@ -63,6 +63,23 @@ async function backend(code, lane, assist) {
   return {run:local};
 }
 
+// The Overlay protocol accepts real item copies only. Keep search experiments
+// in the browser on a separate lane so they cannot evict a listing comparison.
+let searchWorker;
+globalThis.probeEquipment = async (code, slot, probes) => {
+  if (!code) throw Error("Import a complete PoB2 build to search for upgrades.");
+  if (searchWorker?.code !== code) searchWorker = {code, service:backend(code,3)};
+  const worker = searchWorker;
+  try {
+    const result = await (await worker.service).run({slot,probes});
+    if (!result?.base || !result.probes) throw Error(result?.error || "PoB2 could not test this slot.");
+    return result;
+  } catch (error) {
+    if (worker === searchWorker) searchWorker = null;
+    throw error;
+  }
+};
+
 globalThis.previewSingle = async (code,item) => {
   if (!code || !item || item.length>32768 || chrome.runtime.getManifest().permissions.includes("nativeMessaging")) return;
   const service = await backend(code,0);

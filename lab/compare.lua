@@ -31,6 +31,42 @@ local function stats(output)
     return result
 end
 
+-- Simulate one extra modifier at a time on a copy of the active item. Using
+-- the actual slot matters for local defences, weapon damage and gem levels.
+local function probeSlot(q)
+    local tab = build.itemsTab
+    local slot = tab.slots[q.slot]
+    local equipped = slot and tab.items[slot.selItemId]
+    local ws = build.calcsTab.mainEnv.weaponSet or tab.activeItemSet.weaponSet
+    if not equipped or slot.inactive or (slot.weaponSet and slot.weaponSet ~= ws) then
+        return {error="Select the active weapon set in your build first"}
+    end
+    local raw = equipped:BuildRaw()
+    local function measure(line)
+        local copy = new("Item"):Item(raw .. "\n" .. line)
+        -- Unique modifiers may be reordered during parsing.
+        if line ~= "" then
+            local parsed = false
+            for _, mod in ipairs(copy.explicitModLines) do
+                if mod.line == line and not mod.extra then parsed = true break end
+            end
+            if not parsed then return nil end
+        end
+        return stats(calc({repSlotName=q.slot, repItem=copy}))
+    end
+    local control = measure("")
+    local results = {}
+    for i, line in ipairs(q.probes) do
+        if i > 40 then break end
+        local ok, output = pcall(measure, line)
+        if ok and output then results[tostring(i)] = output end
+    end
+    -- Test what an unequip would cost, including lost resistance at cap.
+    -- Removing a skill-granting item can invalidate the main calculation.
+    local ok, empty = pcall(function() return stats(calc({repSlotName=q.slot})) end)
+    return {base=control, probes=results, empty=ok and empty or nil}
+end
+
 local function compare(q)
     if q.xml then
         ready = false
@@ -52,11 +88,13 @@ local function compare(q)
         ready = true
     end
     assert(ready, "No build")
+    if q.probes then return probeSlot(q) end
     if not q.item then return {base=base} end
     if #q.item > 32768 or not q.item:find("Rarity: ") or q.item:lower():find("unidentified") then
         return {error="Incomplete item"}
     end
     local raw = q.item:gsub("\r",""):gsub("^Item Class: [^\n]+\n", "")
+    raw = raw:gsub("\nBlock Chance: ", "\nChance to Block: ")
     local item = new("Item"):Item(raw)
     if not item.base then return {error="Unknown base"} end
     if item.rarity ~= "UNIQUE" and item.rarity ~= "RARE" and item.rarity ~= "MAGIC" then

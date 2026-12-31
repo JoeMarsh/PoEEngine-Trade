@@ -18,6 +18,7 @@
   let resortTimer;
   function clearComparisons() {
     clearTimeout(resortTimer);
+    document.querySelectorAll(".pe-verified-upgrade").forEach(r=>r.classList.remove("pe-verified-upgrade"));
     document.querySelectorAll(".pe-trade-strip").forEach(s=>s.remove());
     document.querySelectorAll(".pe-trade-row-gem").forEach(r=>r.classList.remove("pe-trade-row-gem"));
     evalCache.clear();
@@ -203,6 +204,7 @@
   function markContextInvalidated() {
     if (contextDead) return;
     contextDead = true;
+    document.documentElement.classList.remove("pe-upgrades-only");
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
@@ -394,6 +396,7 @@
       }
     }
     scheduleBatchFlush();
+    if (preview) updateDrawerSummary();
   }
 
   function scheduleBatchFlush() {
@@ -490,7 +493,7 @@
   }
 
   function isDealGem(res) {
-    if (preview && !res?.pobMetric) return false;
+    if (preview && !isUpgrade(res)) return false;
     if (!res?.ok) return false;
     const minPct = Number(state.settings.liveAlertMinPct || 5);
     const maxDiv = dealMaxDivines();
@@ -614,7 +617,19 @@
   }
 
   function cannotEquip(result) {
-    return result.buildBreakers?.some(w => w.code?.startsWith("req_")) ?? false;
+    return result.buildBreakers?.some(w => w.code?.includes("req_")) ?? false;
+  }
+
+  function isUpgrade(res) {
+    if (!res?.ok || !Number.isFinite(res.compositePct) || res.compositePct <= 0.5 || cannotEquip(res)) return false;
+    if (preview && (!res.pobMetric || !res.matchedSlot || res.dpsPct <= -100 || res.ehpPct <= -100)) return false;
+    return !res.buildBreakers?.some(w => w.severity === "high") &&
+      !res.combatSim?.simWarnings?.some(w => w.severity === "high");
+  }
+
+  function syncUpgradeFilter() {
+    document.documentElement.classList.toggle("pe-upgrades-only",
+      Boolean(preview && state.activeBuild && state.settings.upgradesOnly !== false && !contextDead));
   }
 
   function renderRowBadge(rowEl, res) {
@@ -628,6 +643,7 @@
       anchor.appendChild(strip);
     }
 
+    rowEl.classList.toggle("pe-verified-upgrade", Boolean(preview && isUpgrade(res)));
     rowEl.classList.toggle("pe-trade-row-gem", isDealGem(res));
 
     if (!res.ok) {
@@ -856,7 +872,7 @@
     const txt = String(header?.textContent || "").replace(/\s+/g, " ").trim();
     if (!txt) return null;
     if (/no results found/i.test(txt)) return 0;
-    const mMatched = /(\d[\d,]*)\s*matched/i.exec(txt);
+    const mMatched = /(\d[\d,]*)\+?\s*matched/i.exec(txt);
     if (mMatched) return Number(mMatched[1].replace(/,/g, ""));
     const mShowing = /showing\s+(\d[\d,]*)\s+result/i.exec(txt);
     if (mShowing) return Number(mShowing[1].replace(/,/g, ""));
@@ -974,6 +990,8 @@
             gggSorted: false,
           });
           window.location.assign(resp.url);
+        } else if (resp?.error) {
+          setTransientSummary(resp.error, {isWarn:true});
         }
       });
       return;
@@ -1151,17 +1169,24 @@
       return;
     }
     el.classList.remove("is-warn");
-    const scored = (preview ? findTradeRows().map(row=>evalCache.get(row.dataset.id)) : Array.from(evalCache.values()))
-      .filter((r) => r?.ok && (!preview || r.pobMetric));
-    const upgrades = scored.filter((r) => r.compositePct > 0.5 && !cannotEquip(r)).length;
+    const loaded = preview ? findTradeRows().map(row=>evalCache.get(row.dataset.id)) : Array.from(evalCache.values());
+    const scored = loaded.filter((r) => r?.ok && (!preview || r.pobMetric));
+    const upgrades = scored.filter(isUpgrade).length;
     const deals = scored.filter(isDealGem).length;
     const simNote = simTier && simMs != null ? ` · ⚔ ${simTier} ${simMs} ms` : "";
     el.textContent = `${scored.length} scored · ${upgrades} upgrades${deals ? ` · ${deals} ★ deals` : ""}`;
-    if (preview) el.textContent = "PoB2 · " + el.textContent;
+    if (preview && state.activeBuild) {
+      el.textContent = "PoB2 · " + scored.length + "/" + loaded.length + " checked · " + upgrades + " upgrades" +
+        (deals ? " · " + deals + " ★ deals" : "");
+      if (loaded.length && !upgrades && state.settings.upgradesOnly !== false) {
+        el.textContent += " · Load more or uncheck below";
+      }
+    }
     el.title = lastMs ? `${lastMs} ms${simNote}` : "";
   }
 
   function renderDrawer(root) {
+    syncUpgradeFilter();
     const collapsed = Boolean(state.settings.drawerCollapsed);
     root.classList.toggle("pe-drawer-collapsed", collapsed);
 
@@ -1286,6 +1311,9 @@
           </div>
         ` : `<div class="pe-char-meta pe-warn-text">No active build loaded</div>`}
         <div id="pe-scored-summary" class="pe-summary-line">Ready on ${esc(detectLeagueFromPath())}</div>
+        ${preview && b ? `<label class="pe-upgrade-filter" title="PoB2 gain above 0.5% with no severe warnings. Uncheck to show estimates and downgrades.">
+          <input type="checkbox" id="peUpgradesOnly" ${state.settings.upgradesOnly !== false ? "checked" : ""}> Verified upgrades only
+        </label>` : ""}
         <div id="pe-action-banner" class="pe-action-banner" hidden></div>
       </div>
 
@@ -1314,7 +1342,7 @@
           <label class="pe-field">
             <span>Combat Sim</span>
             <select id="peSimTierSelect" class="pe-select" title="Simulated encounter difficulty">
-              <option value="auto" ${(state.settings.combatSimTier || "auto") === "auto" ? "selected" : ""}>Auto (by Lv)</option>
+              <option value="auto" ${(state.settings.combatSimTier || "auto") === "auto" ? "selected" : ""}>Auto (${esc(state.autoTierLabel || "by Lv")})</option>
               <option value="t15" ${state.settings.combatSimTier === "t15" ? "selected" : ""}>T15 Juiced</option>
               <option value="early" ${state.settings.combatSimTier === "early" ? "selected" : ""}>Early Maps</option>
               <option value="campaign" ${state.settings.combatSimTier === "campaign" ? "selected" : ""}>Campaign</option>
@@ -1430,6 +1458,11 @@
         ensureDrawer();
         queueVisibleRows(true);
       }
+    });
+
+    root.querySelector("#peUpgradesOnly")?.addEventListener("change", e => {
+      updateSettings({upgradesOnly:e.target.checked});
+      syncUpgradeFilter();
     });
 
     root.querySelector("#peSortSelect")?.addEventListener("change", async (e) => {
@@ -1571,8 +1604,9 @@
       const enforceLvl = state.settings.enforceMaxLevel !== false;
       const searchGoal = resolveEffectiveSearchGoal();
       const league = detectLeagueFromPath();
+      const requestEpoch = epoch;
       btn.disabled = true;
-      btn.textContent = "...";
+      btn.textContent = preview ? "Testing…" : "...";
       try {
         const resp = await safeSendMessage({
           type: "BUILD_SLOT_SEARCH_URL",
@@ -1586,6 +1620,7 @@
           searchGoal,
           mode: state.settings.mode,
         });
+        if (epoch !== requestEpoch || contextDead) return;
         if (resp?.ok && resp.url) {
           if (!openInNewTab) {
             saveLastHunt({
@@ -1683,7 +1718,7 @@
             evalCache.delete(entry.id);
             const row = document.querySelector('.resultset .row[data-id="'+CSS.escape(entry.id)+'"]');
             row?.querySelector(".pe-trade-strip")?.remove();
-            row?.classList.remove("pe-trade-row-gem");
+            row?.classList.remove("pe-trade-row-gem","pe-verified-upgrade");
           }
           apiCache.set(entry.id, entry);
           pendingIds.add(entry.id);
@@ -1727,6 +1762,7 @@
           if (root && !root.classList.contains("pe-is-dragging")) {
             if (
               Boolean(prev.drawerCollapsed) !== Boolean(next.drawerCollapsed) ||
+              prev.upgradesOnly !== next.upgradesOnly ||
               prev.autoSort !== next.autoSort ||
               prev.searchGoal !== next.searchGoal
             ) {
@@ -1742,6 +1778,7 @@
   } catch {}
 
   async function initState(forceRescore = false) {
+    if (document.readyState === "loading") return;
     const version = ++epoch;
     if (preview && forceRescore) {preview.reset(); clearComparisons();}
     const resp = await safeSendMessage({ type: "GET_STATE" });
@@ -1766,6 +1803,7 @@
     let sawHeader = false;
     for (const m of mutations) {
       if (preview && m.type === "attributes" && m.target.matches(".resultset .row")) {
+        m.target.classList.remove("pe-verified-upgrade","pe-trade-row-gem");
         m.target.querySelector(".pe-trade-strip")?.remove();
         sawRow = true;
       }
@@ -1787,7 +1825,7 @@
     if (sawHeader) inspectHuntResults();
   });
 
-  domObserver.observe(document.body, {
+  domObserver.observe(document, {
     childList: true,
     subtree: true,
     ...(preview ? { attributeFilter: ["data-id"] } : {}),
@@ -1798,5 +1836,11 @@
       setInstantBuyout(true);
     }
   }
-  restoreView().then(() => initState(false));
+  // Capture complete item copies from the first Trade response, even when
+  // it arrives before the drawer can mount. DOM-only rows cannot be verified.
+  function mount() {
+    restoreView().then(() => initState(false));
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, {once:true});
+  else mount();
 })();

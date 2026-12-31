@@ -1,6 +1,10 @@
 # PoE Engine Trade Copilot (Path of Exile 2 Chrome Extension)
 
-Trade Copilot checks items on PoE2 Trade using a bundled Path of Building 2 calculator. Rust WebAssembly supplies early estimates, crafting suggestions, search weights and combat trials. PoB2 checks complete copies against the active export, prioritizing visible rows. **PoB2 Full** uses Full DPS, **PoB2 Main** uses Combined DPS. Both use PoB2 EHP. Unsupported copies and custom old items remain estimates. The first calculation may take several seconds.
+Trade Copilot uses the bundled Path of Building 2 calculator to test stat changes on your equipped gear before searching. PoB2 then checks each complete listing loaded by Trade against your active build. **PoB2 Full** uses Full DPS and **PoB2 Main** uses Combined DPS. Both use PoB2 effective health. The first calculation may take several seconds.
+
+**Verified upgrades only** is on by default with an active build. It shows swaps that improve the selected mix of damage and effective health by more than 0.5%, meet requirements and have no severe warnings. A gain in one stat can outweigh a loss in another. Turn it off to inspect pending checks, estimates and downgrades. The counter covers loaded items. Use **Load More** on Trade to check another group.
+
+PoE Engine supplies quick estimates and runs paired combat trials using the verified stats where supported. **Auto** selects Campaign at levels 1–64, Early Maps at 65–79 and T15 at 80+. **Best Combat Sim** sorts by the trial results. Turning trials off keeps PoB2 comparisons active.
 
 The popup offers an optional connection to a local Overlay with Trade sync enabled. Use its port and pairing token, grant localhost access, then reload Trade. Only matching exports and calculator revisions share a worker. For lower memory use while paired, clear **Help Overlay with large searches** and reload Trade. If the connection fails, the bundled calculator takes over. Choose **Browser only** to revoke access and reload Trade.
 
@@ -11,7 +15,7 @@ The popup offers an optional connection to a local Overlay with Trade sync enabl
 - **Instant Inline Upgrade & Value Badges on `/trade2`:** Every trade card shows net **DPS %**, **EHP %**, **Value per Divine (`% / Div`)**, and flat Life / ES / Spirit / Resist deltas against your equipped item in that slot (automatically comparing both Ring 1 & Ring 2 or Weapon 1 & Weapon 2 to highlight the best slot).
 - **Build-Breaker Warnings:** Immediately flags items that drop Elemental/Chaos resistances below cap, lose required Str/Dex/Int attributes, or reduce Spirit.
 - **Hidden Craft & Rune Potential Preview:** Detects empty Rune/Soul Core sockets, missing quality, and open prefix/suffix slots and simulates socketing optimal Runes/Quality right inside WASM so you spot underpriced craftable steals.
-- **One-Click Weakest-Slot Upgrade Hunter:** Ranks all equipped gear slots by upgrade headroom and opens a native PoE2 `/trade2` weighted-sum search tailored to your build's exact stat priorities + Divine budget cap.
+- **Weakest Slots** suggests places to start. Selecting Search tests individual modifiers on a copy of the active item. The results set trade weights or a minimum item stat, such as shield armour. The search respects budget, level and availability. A guide's named unique takes priority. Inactive weapons need an export with that set active.
 - **One-Click Page Sorting & Smart Live-Search Alerts:** Sort loaded `/trade2` results by **Best Overall Upgrade**, **Best DPS**, **Best EHP**, or **Best % per Divine**, and highlight live-search hits above your `%` upgrade threshold.
 - **Honest Two-Tier Verification:** Marks items with exotic uniques, `+Skill Levels`, conversions, or unrecognized modifiers as `Needs exact PoB2 check` with a 1-click deep-link to verify in full headless PoB2 on [poeengine.com](https://poeengine.com).
 - **Effortless Character Sync (No Cookie Hacks):**

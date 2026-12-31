@@ -642,8 +642,8 @@ test("Local poe2_sim combat batch scores Maps/hr on MS boots, T15 survival, OOM 
   const accel = await getAccel();
   assert.equal(accel.hasCombatSim, true, "poe2_accel.wasm must export poe2_wasm_sim_combat_batch");
 
-  // Level tier resolution & low-level guard
-  assert.equal(resolveCombatTier({ level: 15 }, "auto"), null);
+  // Campaign includes the first character level.
+  for (const level of [1,15,23,39,40,64]) assert.equal(resolveCombatTier({level},"auto").key,"campaign");
   assert.equal(resolveCombatTier({ level: 52 }, "auto").key, "campaign");
   assert.equal(resolveCombatTier({ level: 72 }, "auto").key, "early");
   assert.equal(resolveCombatTier({ level: 92 }, "auto").key, "t15");
@@ -799,13 +799,13 @@ test("Local poe2_sim combat batch scores Maps/hr on MS boots, T15 survival, OOM 
   assert.equal(evNoMana.combatSim.candidate.manaUptimePct, 100);
   assert.ok(!evNoMana.combatSim.simWarnings.some((w) => w.code === "sim_oom"));
 
-  // Low-level character with auto tier cleanly skips T15 combat sim
+  // Low-level characters get paired campaign trials.
   const lvl10Profile = await buildProfileFromPob(SAMPLE_POB_XML.replace('level="92"', 'level="10"'));
   const evLvl10 = evaluateListingForBuild(accel, fastBoots, lvl10Profile, {
     includeCombatSim: true,
     combatSimTier: "auto",
   });
-  assert.equal(evLvl10.combatSim, null);
+  assert.equal(evLvl10.combatSim.tierKey, "campaign");
 });
 
 test("Unique Gloomform (poe.ninja Grants Skill + -------- format) vs Damnation Shroud preserves ES/Fire Res and flags Fire Res breaker", async () => {

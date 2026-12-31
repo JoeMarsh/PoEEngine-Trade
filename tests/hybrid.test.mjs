@@ -63,3 +63,20 @@ test("Effective caps, changed flags, unsupported simulations and missing metrics
   assert.equal(main.r.dpsPct,50);
   assert.equal(run({combatSimTier:"off"}).calls.length,0);
 });
+
+test("a non-damaging main skill still gets defensive comparisons",()=>{
+  const passive={...base,FullDPS:0,CombinedDPS:0};
+  const {r}=run({pob:{base:passive,changes:[{slot:"Ring 1",after:{...passive,TotalEHP:220}}]}});
+  assert.equal(r.dpsPct,0);
+  assert.equal(r.ehpPct,10);
+  assert.equal(r.compositePct,3.5);
+});
+
+test("small resistance losses warn without hiding leveling upgrades",()=>{
+  const before = {...base, ColdResist:36};
+  for (const [cold,severity] of [[35,"medium"],[27,"medium"],[26,"high"]]) {
+    const after = {...better, ColdResist:cold};
+    const {r}=run({pob:{base:before,changes:[{slot:"Ring 2",after}]}});
+    assert.equal(r.buildBreakers.find(w=>w.code==="res_cold").severity,severity);
+  }
+});

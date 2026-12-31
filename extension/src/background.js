@@ -9,7 +9,8 @@ import {
   extractPobCodeFromNinjaHtml,
   fetchPobbinCode,
 } from "./lib/pob-codec.js";
-import { attachCombatSimBatch, evaluateListingForBuild } from "./lib/item-analyzer.js";
+import { attachCombatSimBatch, evaluateListingForBuild, resolveCombatTier } from "./lib/item-analyzer.js";
+import { measureSlot } from "./lib/search-probes.js";
 import {
   buildUpgradeSearchUrl,
   DEFAULT_POE2_LEAGUES,
@@ -29,6 +30,7 @@ const STORAGE_KEYS = {
 };
 
 const DEFAULT_SETTINGS = Object.freeze({
+  upgradesOnly: true,
   mode: "balanced",       // balanced | dps | hc
   combatSimTier: "auto",  // auto | t15 | early | campaign | uber | off
   exPerDivine: 150,
@@ -285,6 +287,7 @@ async function handleGetState() {
   return {
     ok: true,
     activeBuild,
+    autoTierLabel: activeBuild ? resolveCombatTier(activeBuild,"auto")?.label : null,
     builds: builds.map((b) => ({
       id: b.id,
       name: b.name,
@@ -448,11 +451,16 @@ async function handleBuildSlotSearch(msg) {
   const accel = await getWasmAccel();
   const { stage: guideStage } = resolveActiveGuideStage(guides, builds, activeBuild, settings, accel);
   const rankings = rankSlotsForUpgrade(accel, activeBuild);
-  const slotInfo = rankings.find((s) => s.slot === msg.slot) || rankings[0];
+  const slotInfo = msg.slot ? rankings.find((s) => s.slot === msg.slot) : rankings[0];
   if (!slotInfo) {
     throw new Error(`No tradeable equipped item found for slot "${msg.slot}".`);
   }
+  const mode = msg.mode || settings.mode;
+  const measured = globalThis.probeEquipment
+    ? await measureSlot(activeBuild, slotInfo, mode, globalThis.probeEquipment)
+    : undefined;
   const spec = await buildUpgradeSearchUrl(slotInfo, activeBuild, {
+    measured,
     instantBuyout: msg.instantBuyout === true,
     league: msg.league || settings.league,
     maxDivines: Number(msg.maxDivines || 0),
@@ -463,7 +471,7 @@ async function handleBuildSlotSearch(msg) {
     relaxFactor: msg.relaxFactor != null ? Number(msg.relaxFactor) : 1.0,
     searchGoal: msg.searchGoal || settings.searchGoal || "auto",
     exPerDivine: Number(settings.exPerDivine || 150),
-    mode: msg.mode || settings.mode,
+    mode,
     guideStage,
   });
   return { ok: true, ...spec, slotInfo };

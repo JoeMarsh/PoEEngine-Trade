@@ -67,7 +67,7 @@ export function inferTradeCategory(slotName, parsedItem) {
   if (/jewel/i.test(slotName || "")) return "jewel";
   const combined = `${parsedItem?.item_class || ""} ${parsedItem?.item_type || ""} ${parsedItem?.base_name || ""}`.toLowerCase();
   if (/buckler/.test(combined)) return "armour.buckler";
-  if (/shield/.test(combined)) return "armour.shield";
+  if (/shield|\btarges?\b/.test(combined)) return "armour.shield";
   if (/quiver/.test(combined)) return "armour.quiver";
   if (/focus|foci/.test(combined)) return "armour.focus";
   if (/quarterstaff|quarterstaves/.test(combined)) return "weapon.warstaff";
@@ -376,7 +376,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   // Target Guide Unique override (or equipped Unique slot): search exact unique name within budget & level
   const targetUniqueName = (guideSlot?.rarity === "UNIQUE" && guideSlot.name)
     ? guideSlot.name
-    : (slotInfo.rarity === "UNIQUE" && slotInfo.name ? slotInfo.name : "");
+    : (!options.measured && slotInfo.rarity === "UNIQUE" && slotInfo.name ? slotInfo.name : "");
 
   if (targetUniqueName) {
     const query = {
@@ -419,6 +419,11 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     },
   };
 
+  // Avoid pages of identical cheap uniques ahead of verifiable upgrades.
+  // A named guide target is handled above. Loosening includes uniques again.
+  if (options.measured && (slotInfo.rarity === "UNIQUE" || relaxFactor < 1)) {
+    delete filters.type_filters.filters.rarity;
+  }
   if (maxLevel > 0) {
     filters.req_filters = {
       disabled: false,
@@ -441,7 +446,7 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
   let recommendedGggSort = "sum";
 
   // Slot-specific practical floor filters scaled to character level so leveling searches return real equippable upgrades
-  if (effectiveCategory === "armour.boots") {
+  if (!options.measured && effectiveCategory === "armour.boots") {
     const levelMsCap = maxLevel > 0 && maxLevel <= 20
       ? 10
       : (isEarlyLeveling ? 15 : (maxLevel > 0 && maxLevel <= 55 ? 20 : 25));
@@ -453,7 +458,43 @@ export async function buildUpgradeSearchUrl(slotInfo, buildProfile, options = {}
     }
   }
 
-  if (effectiveCategory.startsWith("weapon.")) {
+  if (options.measured) {
+    const {gains,resistanceMinimums} = options.measured;
+    for (const {id,min,element} of resistanceMinimums) {
+      andFilters.push({id,value:{min}});
+      summaryParts.push(min+"%+ "+element+" Res");
+    }
+    const sameType = effectiveCategory === slotInfo.category;
+    const values = {ar:m.armourAr, ev:m.armourEv, es:m.armourEs, dps:m.weaponDps};
+    // A defence can be the main source of damage. Search the final item
+    // property so a stronger base qualifies even without a specific affix.
+    const primary = sameType && gains.find(g => g.equipment && g.dps > 0 &&
+      g.gain >= gains[0].gain * 0.5 && values[g.equipment] > 0);
+    if (primary) {
+      const field = primary.equipment;
+      const current = values[field];
+      const floor = Math.max(1,Math.ceil(current * (isEarlyLeveling ? 1.2 : 1.05) * relaxFactor));
+      equipFilters[field] = {min:floor};
+      const label = {ar:"Armour",ev:"Evasion",es:"Energy Shield",dps:"DPS"}[field];
+      summaryParts.push("≥"+floor+" "+label);
+      recommendedGggSort = field === "dps" ? "dps" : null;
+    } else {
+      // Ten points per percent of measured improvement. Limit the group to
+      // the most useful rolls to keep trade URLs and filter counts bounded.
+      for (const g of gains.slice(0,16)) {
+        const weight = Math.max(0.01,Number((10*g.gain/g.units).toFixed(2)));
+        weightFilters.push({id:g.id,value:{weight}});
+      }
+      if (weightFilters.length) {
+        const target = Math.min(4, gains[0].gain * 0.8);
+        weightMin = Math.max(1,Math.round(10 * target * relaxFactor));
+        summaryParts.push("Sum ≥"+weightMin);
+      } else {
+        recommendedGggSort = null;
+      }
+    }
+    summaryParts.push("PoB2");
+  } else if (effectiveCategory.startsWith("weapon.")) {
     if (isAttack && !["weapon.wand", "weapon.staff", "weapon.sceptre"].includes(effectiveCategory)) {
       recommendedGggSort = "dps";
       if (m.weaponDps > 20 && effectiveCategory === slotInfo.category) {

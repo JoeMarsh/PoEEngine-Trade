@@ -74,3 +74,29 @@ test("a lost Overlay connection falls back to the same build and skips repeated 
   assert.equal(calls[1].xml,undefined);
   assert.equal(calls[0].key,calls[1].key);
 });
+
+test("search probes stay local and reuse a worker only for the same export",async()=>{
+  const calls=[];
+  const script=fs.readFileSync(new URL("../lab/controller.js",import.meta.url),"utf8").replace(/^import .*$/m,"");
+  const ctx={
+    chrome:{
+      storage:{session:{get:async()=>({pobLink:{token:"fixture",port:47821}})}},
+      offscreen:{hasDocument:async()=>true},
+      runtime:{onConnect:{addListener(){}},sendMessage:async msg=>{
+        calls.push(msg);
+        return msg.previewRequest.slot==="Weapon 2 Swap" ? {error:"inactive"} : {base:{},probes:{}};
+      }},
+    },
+    decodePobCodeToXml:async code=>code,crypto,
+    fetch:()=>assert.fail("search must use the browser"),
+  };
+  vm.runInNewContext(script,ctx);
+  const stats=["+40 to maximum Life"];
+  await ctx.probeEquipment("first","Ring 1",stats);
+  await ctx.probeEquipment("first","Ring 2",stats);
+  await ctx.probeEquipment("second","Boots",stats);
+  assert.deepEqual(calls.map(c=>c.xml),["first",undefined,"second"]);
+  assert.ok(calls.every(c=>c.lane===3 && c.previewRequest.probes===stats));
+  assert.notEqual(calls[0].key,calls[2].key);
+  await assert.rejects(ctx.probeEquipment("second","Weapon 2 Swap",stats),/inactive/);
+});

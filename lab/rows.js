@@ -176,7 +176,9 @@ globalThis.pobRows = (() => {
     if (res.pobMetric) {
       current.delete(id);
       el.textContent = "PoB2 " + (res.pobMetric === "FullDPS" ? "Full" : "Main");
-      el.title = res.matchedSlot+" · "+res.pobMetric+" / EHP"+(res.simUnavailable ? " · Simulation unavailable" : " · Rust combat model");
+      const trial = res.combatSim ? res.combatSim.tierLabel+" combat trials"
+        : res.simUnavailable ? "Combat trials unavailable" : "Combat trials off";
+      el.title = res.matchedSlot+" · "+res.pobMetric+" / EHP · "+trial;
       return;
     }
     metrics.title = "Rust estimate";
@@ -192,7 +194,7 @@ globalThis.pobRows = (() => {
     }
     let item;
     try {
-      const bytes = Uint8Array.from(atob(source.item.extended.text), c=>c.charCodeAt(0));
+      const bytes = Uint8Array.from(atob(source.item.extended.text.replace(/-/g,"+").replace(/_/g,"/")), c=>c.charCodeAt(0));
       item = new TextDecoder("utf-8", {fatal:true}).decode(bytes);
       if (item.length > 32768 || !item.includes("Rarity: ")) throw Error();
     } catch {

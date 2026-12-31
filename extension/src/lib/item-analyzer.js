@@ -73,7 +73,7 @@ const SCORE_MODES = {
 const COMBAT_TIER_META = {
   t15: { preset: 0, key: "t15", label: "T15", fullLabel: "T15 Juiced" },
   early: { preset: 1, key: "early", label: "Early Map", fullLabel: "Early Maps (T1-T5)" },
-  campaign: { preset: 2, key: "campaign", label: "Campaign", fullLabel: "Campaign (Lv 40-64)" },
+  campaign: { preset: 2, key: "campaign", label: "Campaign", fullLabel: "Campaign (Lv 1-64)" },
   uber: { preset: 3, key: "uber", label: "Uber", fullLabel: "Pinnacle Uber" },
 };
 
@@ -84,8 +84,7 @@ export function resolveCombatTier(buildProfile, requestedTier = "auto") {
   if (req === "off") return null;
   if (COMBAT_TIER_META[req]) return COMBAT_TIER_META[req];
   const lvl = Number(buildProfile?.level || 0);
-  if (lvl > 0 && lvl < 40) return null;
-  if (lvl >= 40 && lvl < 65) return COMBAT_TIER_META.campaign;
+  if (lvl > 0 && lvl < 65) return COMBAT_TIER_META.campaign;
   if (lvl >= 65 && lvl < 80) return COMBAT_TIER_META.early;
   return COMBAT_TIER_META.t15;
 }
@@ -818,6 +817,8 @@ function sumAttributeMod(parsedItem, statName) {
 /**
  * Detect build-breaking regressions (resistance drops below cap, missing attributes, Spirit loss, level req).
  */
+export const SEVERE_RES_LOSS = 10;
+
 export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile, pair) {
   const warnings = [];
   const res = buildProfile?.resistances || {
@@ -843,7 +844,7 @@ export function detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile
       const cap = pair?.after[elem+"ResistMax"] ?? 75;
       if (effectiveTotal < cap) {
         warnings.push({
-          severity: effectiveTotal < 65 ? "high" : "medium",
+          severity: effectiveTotal < 65 && delta <= -SEVERE_RES_LOSS ? "high" : "medium",
           code: `res_${elem.toLowerCase()}`,
           label: `${elem} Res → ${Math.round(effectiveTotal)}%`,
           detail: `Loses ${Math.abs(Math.round(delta))}% ${elem} Resistance (drops below ${cap}% cap).`,
@@ -952,9 +953,13 @@ export function explainExactCheckReasons(evalRes, candParsed) {
   return reasons;
 }
 
-function computeCompositeScore(netDpsPct, netEhpPct, mode = "balanced") {
+export function weightedGain(netDpsPct, netEhpPct, mode = "balanced") {
   const cfg = SCORE_MODES[mode] || SCORE_MODES.balanced;
-  return Number((netDpsPct * cfg.dpsWeight + netEhpPct * cfg.ehpWeight).toFixed(2));
+  return netDpsPct * cfg.dpsWeight + netEhpPct * cfg.ehpWeight;
+}
+
+function computeCompositeScore(netDpsPct, netEhpPct, mode) {
+  return Number(weightedGain(netDpsPct,netEhpPct,mode).toFixed(2));
 }
 
 function buildCraftedVariantText(baseText, candParsed, meta, buildProfile) {
@@ -1026,13 +1031,16 @@ function buildCraftedVariantText(baseText, candParsed, meta, buildProfile) {
 function pobDeltas({base,after},key) {
   const delta = k => after[k]-base[k];
   const values = {
-    dps_pct_change:100*delta(key)/base[key], ehp_pct_change:100*delta("TotalEHP")/base.TotalEHP,
+    // A non-damaging main skill has no percentage DPS baseline. Still
+    // compare defences, without inventing a DPS gain or accepting missing data.
+    dps_pct_change:base[key] === 0 ? 0 : 100*delta(key)/base[key],
+    ehp_pct_change:100*delta("TotalEHP")/base.TotalEHP,
     d_life_flat:delta("Life"), d_es_flat:delta("EnergyShield"), d_evasion_flat:delta("Evasion"),
     d_armour_flat:delta("Armour"), d_mana_regen:delta("ManaRegenRecovery"), d_spirit:delta("Spirit"),
     d_fire_res:delta("FireResist"), d_cold_res:delta("ColdResist"), d_lightning_res:delta("LightningResist"),
     d_chaos_res:delta("ChaosResist"), moveSpeed:100*delta("EffectiveMovementSpeedMod"),
   };
-  if (!(base[key]>0 && base.TotalEHP>0 && after[key]>=0 && after.TotalEHP>=0) ||
+  if (!(base[key]>=0 && base.TotalEHP>0 && after[key]>=0 && after.TotalEHP>=0) ||
       !Object.values(values).every(Number.isFinite)) throw Error("Incomplete comparison");
   return values;
 }
@@ -1120,8 +1128,7 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
       ? Number(weaponPreview.combinedDpsPct.toFixed(2))
       : Number(Number(evalRes.dps_pct_change || 0).toFixed(2));
     const netEhpPct = pair ? evalRes.ehp_pct_change : Number(Number(evalRes.ehp_pct_change || 0).toFixed(2));
-    const weights = SCORE_MODES[mode] || SCORE_MODES.balanced;
-    const compositePct = pair ? netDpsPct*weights.dpsWeight + netEhpPct*weights.ehpWeight
+    const compositePct = pair ? weightedGain(netDpsPct,netEhpPct,mode)
       : computeCompositeScore(netDpsPct, netEhpPct, mode);
 
     const buildBreakers = detectBuildBreakers(evalRes, oldParsed, candParsed, buildProfile, pair);
@@ -1133,7 +1140,10 @@ export function evaluateListingForBuild(accel, listing, buildProfile, options = 
     );
     const slotRankScore = compositePct - breakerPenalty;
 
-    const blocked = Boolean(pair && buildBreakers.some(w=>w.code.includes("req_")));
+    // A large gain on an unsafe ring swap must not hide a safe upgrade
+    // available in the other slot.
+    const blocked = Boolean(pair && (netDpsPct <= -100 || netEhpPct <= -100 ||
+      buildBreakers.some(w=>w.severity === "high")));
     if (!bestResult || (bestResult.blocked !== blocked ? !blocked : slotRankScore > bestResult._slotRankScore)) {
       bestResult = {
         blocked, pair,

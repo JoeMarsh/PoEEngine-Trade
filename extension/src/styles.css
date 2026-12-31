@@ -1,5 +1,7 @@
 /* PoE Engine Trade Copilot — Scoped styles for pathofexile.com/trade2/* */
 
+.pe-upgrades-only .resultset .row[data-id]:not(.pe-verified-upgrade) { display: none !important; }
+.pe-upgrade-filter { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; font-size: 12px; cursor: pointer; }
 .pe-drawer, .pe-trade-strip {
   --pe-rule: #423e37;
   --pe-quiet: #b9b3a8;
